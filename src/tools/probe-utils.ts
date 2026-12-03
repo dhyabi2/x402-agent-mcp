@@ -1,6 +1,14 @@
 import { CASPER_CHAIN, isCasperNetwork } from "../casper/networks.js";
 import { aliasForCaip2 } from "../evm/networks.js";
 import { NANO_CHAIN, isNanoNetwork } from "../nano/networks.js";
+// Issue #59 (req 6): exact Solana CAIP-2 ids (public protocol identifiers).
+import { SOLANA_MAINNET_CAIP2, SOLANA_DEVNET_CAIP2, SOLANA_TESTNET_CAIP2 } from "@x402/svm";
+// Issue #58: every fetch site in this shared probe surface goes through the
+// one transport guard — private/loopback/link-local hosts are refused before
+// any request and redirects are refused (REDIRECT_REFUSED), never followed.
+// x402_crawl_directory and x402_probe_allowlist probe through these helpers,
+// so the guard covers them without a second fetch path.
+import { guardedFetch, isTransportRefusal, type GuardCode } from "../transport/guard.js";
 
 /** Fetch a URL and return its parsed JSON body, or null on any failure
  * (network error, non-2xx, or body that is not valid JSON — e.g. an HTML
@@ -9,7 +17,7 @@ export async function fetchJson(url: string, timeoutMs: number = 10000): Promise
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    const resp = await fetch(url, {
+    const resp = await guardedFetch(url, {
       signal: controller.signal,
       headers: { Accept: "application/json" },
     });
@@ -40,10 +48,23 @@ export function isX402Manifest(data: any): boolean {
  * ids resolve through the shared CAIP-2 vocabulary (src/evm/networks.ts) —
  * eip155:137 ⇒ "polygon", eip155:42161 ⇒ "arbitrum", eip155:1 ⇒ "ethereum",
  * and an UNKNOWN eip155:* id returns VERBATIM (never "base" — that substring
- * collapse was the #32 bug). Solana/Casper checks and the raw-string fallback
- * are unchanged. */
+ * collapse was the #32 bug).
+ * Issue #59 (req 6): the SOLANA side is exact now too — the chain vocabulary
+ * is reached ONLY through the protocol's exact identifiers: the SDK's Solana
+ * CAIP-2 ids (mainnet/devnet/testnet), the V1 protocol network name and the
+ * bare mainnet genesis (the pre-#59 vocabulary). A namespace whose NAME
+ * happens to contain "solana" (<prefix>;solana) or an UNKNOWN solana:*
+ * genesis stays VERBATIM — classification is never substring matching. */
 export function parseChainFromNetwork(network: string): string {
-  if (network.includes("solana") || network.includes("5eykt4")) return "solana";
+  if (
+    network === "solana"
+    || network === SOLANA_MAINNET_CAIP2
+    || network === SOLANA_DEVNET_CAIP2
+    || network === SOLANA_TESTNET_CAIP2
+    || network === "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+  ) {
+    return "solana";
+  }
   const evmAlias = aliasForCaip2(network);
   if (evmAlias !== "") return evmAlias;
   if (isCasperNetwork(network)) return CASPER_CHAIN;
@@ -69,7 +90,7 @@ export async function fetchRootPaymentChallenge(url: string, timeoutMs: number =
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    const resp = await fetch(url, { signal: controller.signal });
+    const resp = await guardedFetch(url, { signal: controller.signal });
     clearTimeout(timeout);
     return decodePaymentRequiredHeader(resp.headers.get("payment-required"));
   } catch {
@@ -89,18 +110,67 @@ export interface LivenessProbeResult {
   latency_ms: number;
   /** Diagnostic message — present only on error (timeout, DNS, refused, …). */
   error?: string;
+  /** The stable transport refusal code (issue #58: PRIVATE_HOST_REFUSED,
+   * REDIRECT_REFUSED, HTTP_NOT_ALLOWED, URL_INVALID) when this error outcome
+   * IS a transport-guard refusal — absent for timeouts, network failures and
+   * the oversized-payment-data outcomes (those surface through `error` with
+   * the paid flow's own cap wording). */
+  error_code?: GuardCode;
+}
+
+/** The paid flow's own payment-data caps, applied here too (issue #67 req 1:
+ * the probe must refuse what the paid probe refuses): `fetch.ts` refuses a
+ * payment-required header longer than 64 KiB ("Payment header exceeds size
+ * limit") and the paid bounded read (`casper-fetch.boundedText`) refuses a
+ * body past 64 KiB ("Payment response exceeds size limit"). */
+const PAYMENT_REQUIRED_HEADER_CAP = 65_536;
+const PAYMENT_REQUIRED_BODY_CAP = 65_536;
+
+/** Bounded body read for the header-less-402 fallback (adapted from
+ * casper-fetch's boundedText, which throws on oversize). Kept local so this
+ * shared probe surface stays free of the payment SDK casper-fetch imports.
+ * Reads at most PAYMENT_REQUIRED_BODY_CAP bytes and throws when the body
+ * exceeds it — an oversized body is an attack signal, never read on. */
+async function boundedProbeBody(response: Response, limit: number = PAYMENT_REQUIRED_BODY_CAP): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error("Payment response exceeds size limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** Probe a URL for a 402 PAYMENT-REQUIRED challenge and classify the outcome
- * (issue #34, L6):
+ * (issue #34, L6; issue #67 req 1 — the guard/cap outcomes x402_inspect
+ * reports):
  *   - status 402 with a decodable payment-required header ⇒ live_402 (with the
- *     parsed challenge object)
+ *     parsed challenge object); a payment-required header longer than 64 KiB
+ *     is an error outcome (never parsed, the paid probe's own cap);
+ *   - a 402 with NO payment-required header falls back to the bounded BODY
+ *     read the paid probe uses header-less (a JSON object body ⇒ live_402;
+ *     a body past 64 KiB is an error outcome, anything else ⇒ no_402);
  *   - any other answered response, or a 402 whose header does not decode ⇒
  *     no_402
- *   - a thrown/aborted request (timeout, network failure) ⇒ error (never live)
- * Redirects are never followed (redirect: "error"), only the response header
- * is read, and nothing is ever paid or authenticated — one shared HTTP stack
- * (this module), no second client. */
+ *   - a thrown/aborted request (timeout, network failure, transport refusal)
+ *     ⇒ error (never live); a transport refusal carries its stable code in
+ *     `error_code` (PRIVATE_HOST_REFUSED / REDIRECT_REFUSED / …).
+ * Redirects are never followed (redirect: "manual" — a 3xx is refused
+ * REDIRECT_REFUSED by the transport guard, issue #58), only the response
+ * header is read, and nothing is ever paid or authenticated — one shared HTTP
+ * stack (this module), no second client. */
 export async function probePaymentChallenge(url: string, timeoutMs: number = 10000): Promise<LivenessProbeResult> {
   const started = Date.now();
   try {
@@ -108,19 +178,51 @@ export async function probePaymentChallenge(url: string, timeoutMs: number = 100
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     let resp: Response;
     try {
-      resp = await fetch(url, { signal: controller.signal, redirect: "error" });
+      resp = await guardedFetch(url, { signal: controller.signal });
     } finally {
       clearTimeout(timeout);
     }
     if (resp.status !== 402) {
       return { kind: "no_402", latency_ms: Date.now() - started };
     }
-    const challenge = decodePaymentRequiredHeader(resp.headers.get("payment-required"));
-    if (!challenge) {
-      return { kind: "no_402", latency_ms: Date.now() - started };
+    const encoded = resp.headers.get("payment-required");
+    // Issue #67 req 1: the SAME oversize caps the paid probe refuses with —
+    // an oversized payment payload is an attack signal, never parsed.
+    if (encoded !== null && encoded.length > PAYMENT_REQUIRED_HEADER_CAP) {
+      return { kind: "error", latency_ms: Date.now() - started, error: "Payment header exceeds size limit" };
     }
-    return { kind: "live_402", challenge, latency_ms: Date.now() - started };
+    const challenge = decodePaymentRequiredHeader(encoded);
+    if (challenge) {
+      return { kind: "live_402", challenge, latency_ms: Date.now() - started };
+    }
+    if (encoded === null) {
+      // Header absent: exactly the fallback the paid probe parses on a 402
+      // (header else bounded body). An oversized body is refused as an error
+      // outcome — bounded read, never read on; a body that is not a JSON
+      // object is just "answered, nothing decodable" (no_402).
+      let body: string;
+      try {
+        body = await boundedProbeBody(resp);
+      } catch (err: any) {
+        return { kind: "error", latency_ms: Date.now() - started, error: String(err?.message ?? err).slice(0, 200) };
+      }
+      try {
+        const parsed = JSON.parse(body) as unknown;
+        if (parsed !== null && typeof parsed === "object") {
+          return { kind: "live_402", challenge: parsed, latency_ms: Date.now() - started };
+        }
+      } catch {
+        // not a JSON object body — no_402 below
+      }
+    }
+    return { kind: "no_402", latency_ms: Date.now() - started };
   } catch (err: any) {
+    // Issue #58: a transport guard refusal reports as a stable error outcome
+    // ("PRIVATE_HOST_REFUSED: …" / "REDIRECT_REFUSED: …") — never live, never
+    // followed. The refusal detail already carries the stable code.
+    if (isTransportRefusal(err)) {
+      return { kind: "error", latency_ms: Date.now() - started, error: err.message, error_code: err.code };
+    }
     return { kind: "error", latency_ms: Date.now() - started, error: String(err?.message ?? err).slice(0, 200) };
   }
 }
@@ -165,9 +267,14 @@ export async function findPaymentChallenge(baseUrl: string, timeoutMs: number = 
 // ---------------------------------------------------------------------------
 
 /** The substitute token for parametrized probe candidates (issue #38, P3).
- * MEASURED (plan fact 5): a clearly-marked placeholder is a valid
- * representative probe — /price/x402-probe answers 402 where /price/{address}
- * is the advertised shape. */
+ * MEASURED: a clearly-marked placeholder is a valid representative probe —
+ * a placeholder probe can answer 402 on an advertised parametrized route.
+ * Note (issue #50): address-token routes that validate the parameter
+ * pre-settle answer 400 for the placeholder token — there the operator's
+ * directory-row pin may carry a REAL example token instead; the placeholder
+ * stays the generic representative for wildcard/advertised-path probes
+ * elsewhere. (Which concrete routes a given service serves rotates, so no
+ * per-service route is named here.) */
 export const PROBE_PLACEHOLDER = "x402-probe";
 
 /** Substitute path/query placeholders in a candidate path with the probe

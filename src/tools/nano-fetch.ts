@@ -7,11 +7,16 @@ import { blockingEnforcement, intentEnforcement } from '../payment-intent/execut
 import { intentManager } from '../payment-intent/manager.js';
 import type { IntentRejectCode, PaymentIntent } from '../payment-intent/types.js';
 import { boundedText } from './casper-fetch.js';
+import { paidTimeoutMs } from '../transport/replay.js';
 
 /** Reporting only: a ledger read failure here must not turn a completed send into an error. */
 function dailyAuthorizedRaw(): string | undefined {
   try { return nanoBudget.getDailySpent().toString(); } catch { return undefined; }
 }
+
+/** Attached to every `paid: 'unknown'` result: nothing deduplicates a Nano
+ * send across calls, so a retry publishes a new send. */
+const UNKNOWN_OUTCOME_NOTE = 'A send was attempted and its outcome is unknown: calling x402_fetch again sends AGAIN (no deduplication across calls; the Nano daily cap still bounds it). Check the block on your node before retrying.';
 
 export async function fetchNano(
   url: string,
@@ -45,7 +50,9 @@ export async function fetchNano(
     registerNanoScheme(client, sender, network, (hash) => { published = hash; }, (hash) => { confirmed = hash; });
     authorized = guardNanoPayments(client, network);
     const transport: typeof fetch = async (input, init) => {
-      const response = await fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(30000) });
+      // X402_PAID_TIMEOUT_MS bounds the paid Nano leg exactly as it bounds
+      // the USD and Casper paid legs (the parsed, fail-closed value).
+      const response = await fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(paidTimeoutMs(process.env)) });
       for (const name of ['payment-required', 'payment-response', 'x-payment-response']) {
         if ((response.headers.get(name)?.length ?? 0) > 65536) throw new Error('Payment header exceeds size limit');
       }
@@ -65,19 +72,43 @@ export async function fetchNano(
       status: response.status, url, chain: 'nano',
       // A confirmed send block is final on Nano: the XNO has left the account
       // whether or not the server then serves the resource.
-      paid: confirmed !== undefined, accepted: confirmed !== undefined && response.status === 200,
+      paid: confirmed !== undefined ? true : authorized() > 0n ? 'unknown' : false,
+      accepted: confirmed !== undefined && response.status === 200,
       block_hash: confirmed, authorized_raw: authorized().toString(), authorized_xno: rawToXno(authorized()),
       daily_authorized_raw: dailyAuthorizedRaw(), payment_receipt: receipt, body: result,
+      ...(confirmed === undefined && authorized() > 0n ? { retry_note: UNKNOWN_OUTCOME_NOTE } : {}),
     }) }] };
   } catch {
     // Never echo SDK/RPC errors: the node URL or wallet id may appear in them.
     error = published
       ? `Nano send ${published} was published but the paid request did not complete; the budget stays reserved`
       : 'Nano payment failed validation, sending or transport; authorization budget remains reserved if a send was attempted';
-    return { content: [{ type: 'text' as const, text: JSON.stringify({ error, url, chain: 'nano', block_hash: published }) }] };
+    // The tri-state paid flag the USD and Casper legs use: a confirmed send
+    // is paid; a send that was attempted without confirmation is 'unknown'
+    // (never false after a send); nothing authorized is false.
+    const sendAttempted = authorized() > 0n;
+    return { content: [{ type: 'text' as const, text: JSON.stringify({
+      error, url, chain: 'nano', block_hash: published,
+      paid: confirmed !== undefined ? true : sendAttempted ? 'unknown' : false,
+      authorization_sent: sendAttempted,
+      authorized_raw: authorized().toString(),
+      ...(confirmed === undefined && sendAttempted ? { retry_note: UNKNOWN_OUTCOME_NOTE } : {}),
+    }) }] };
   } finally {
-    logPayment({ timestamp: new Date().toISOString(), url, method, chain: 'nano',
-      currency: 'XNO', amount_raw: authorized().toString(), tx_hash: confirmed ?? published,
-      status: confirmed ? 'success' : 'failed', ...(httpStatus !== undefined ? { http_status: httpStatus } : {}), error });
+    // The shared counted-spend ledger statuses (payment-utils isCountedSpend):
+    // - a confirmed send served with a 200 is `success`;
+    // - a confirmed send the server did not serve is `settled_unserved` —
+    //   the confirmed block is settlement evidence, so it counts permanently;
+    // - an attempted send with no confirmed block is `authorized_unserved`
+    //   (outcome unknown), written with NO expires_at, so it counts until the
+    //   UTC day rollover and rehydrates identically after a restart.
+    // Nothing authorized writes no payment row at all (not a payment).
+    const authorizedRaw = authorized();
+    if (authorizedRaw > 0n) {
+      const status = confirmed === undefined ? 'authorized_unserved' : httpStatus === 200 ? 'success' : 'settled_unserved';
+      logPayment({ timestamp: new Date().toISOString(), url, method, chain: 'nano', network: network,
+        currency: 'XNO', amount_raw: authorizedRaw.toString(), tx_hash: confirmed ?? published,
+        status, ...(httpStatus !== undefined ? { http_status: httpStatus } : {}), error });
+    }
   }
 }

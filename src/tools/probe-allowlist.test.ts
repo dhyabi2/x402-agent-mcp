@@ -284,8 +284,11 @@ it('issue #38 regression: root free/404 but the API path challenges ⇒ recorded
 });
 
 it('advertised GET paths are probed ahead of root and win — with placeholders substituted only in the request URL', async () => {
-  // Plan fact 5: svm402.com advertises /price/{address} — the clearly-marked
-  // placeholder probe is a valid representative.
+  // Mechanism fixture (issue #50 rewording): this was originally modelled on
+  // a real host's parametrized GET paid paths, but which concrete route a
+  // service serves rotates — so the fixture pins the MECHANISM on a synthetic
+  // host: the clearly-marked placeholder probe is a valid representative on
+  // advertised parametrized GET paths.
   writeDirectory([seedEntry('Svm', 'https://svm.example', {
     source: 'seed',
     endpoints: [{ path: '/price/{address}', method: 'GET', price_usdc: '0.01', description: '' }],

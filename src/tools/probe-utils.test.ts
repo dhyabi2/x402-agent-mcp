@@ -290,7 +290,11 @@ describe('probePaymentChallenge — the discriminated liveness probe (issue #34)
     assert.equal(result.error, undefined);
     assert.ok(Number.isFinite(result.latency_ms) && result.latency_ms >= 0, 'latency is always recorded');
     assert.equal(seen.length, 1, 'exactly one request');
-    assert.equal(seen[0].init.redirect, 'error', 'redirects are never followed');
+    // Issue #58 disclosed deviation: the guard refuses redirects with
+    // redirect: "manual" + a stable REDIRECT_REFUSED code instead of
+    // redirect: "error"'s indistinct TypeError — the pinned intent
+    // ("redirects are never followed") is unchanged.
+    assert.equal(seen[0].init.redirect, 'manual', 'redirects are never followed');
   });
 
   it('a 402 whose header is missing or undecodable is no_402 (answered, but nothing decodable)', async () => {
@@ -307,13 +311,21 @@ describe('probePaymentChallenge — the discriminated liveness probe (issue #34)
   });
 
   it('any non-402 answered response is no_402 — never live by HTTP status alone', async () => {
-    for (const status of [200, 301, 404, 500]) {
+    // Issue #58: the redirect status moved out of this loop — with the shared
+    // transport guard a 3xx is REFUSED (stable REDIRECT_REFUSED error outcome),
+    // never followed and never classified as an answered no_402. The pinned
+    // intent ("redirects never count as liveness") now holds MORE strictly.
+    for (const status of [200, 404, 500]) {
       globalThis.fetch = (async () => new Response('body', { status })) as any;
       const result = await probePaymentChallenge('https://probe.invalid/api');
       assert.equal(result.kind, 'no_402', `status ${status} is an answer, not liveness`);
       assert.equal(result.challenge, undefined);
       assert.equal(result.error, undefined);
     }
+    globalThis.fetch = (async () => new Response('body', { status: 301, headers: { location: 'http://10.1.2.3/' } })) as any;
+    const redirected = await probePaymentChallenge('https://probe.invalid/api');
+    assert.equal(redirected.kind, 'error', 'a redirect is refused by the transport guard — never live, never merely no_402');
+    assert.equal(redirected.error?.startsWith('REDIRECT_REFUSED: '), true, `stable code prefix, got: ${redirected.error}`);
   });
 
   it('a thrown fetch is error with the diagnostic carried — and never live', async () => {
@@ -328,6 +340,14 @@ describe('probePaymentChallenge — the discriminated liveness probe (issue #34)
   it('an aborted probe (timeout) is error, never live_402', async () => {
     globalThis.fetch = (async (_url: unknown, init: any) => {
       const signal: AbortSignal = init.signal;
+      // Issue #80 drive-by (test harness realism — the flake this PR's extra
+      // suite load exposed): guardedFetch's guardUrl does a REAL dns lookup
+      // before the mock is invoked (slow.invalid is not allowlisted); under
+      // parallel-suite load that lookup can outlast the 20 ms probe timeout,
+      // so the signal may already be aborted here. Real fetch rejects
+      // immediately on an already-aborted signal — the mock must too, or the
+      // listener (registered after the event) never fires and the test hangs.
+      if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
       return await new Promise<Response>((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')));
       });
@@ -338,5 +358,35 @@ describe('probePaymentChallenge — the discriminated liveness probe (issue #34)
     assert.match(result.error ?? '', /abort/i);
     assert.ok(result.latency_ms >= 10, 'latency reflects the real wait');
     assert.ok(Date.now() - started < 5000, 'the timeout must actually cut the probe short');
+  });
+
+  // Issue #67 req 1 (fix round 2): the probe refuses the SAME oversized
+  // payment data as the paid flow's probe (fetch.ts's 64 KiB payment-required
+  // cap, boundedText's 64 KiB body cap) — reported error outcomes, never
+  // parsed, never a payment attempt.
+  it('a 402 whose payment-required header exceeds the paid-path cap is an error outcome (never parsed)', async () => {
+    globalThis.fetch = (async () =>
+      new Response('Payment Required', { status: 402, headers: { 'payment-required': 'a'.repeat(65537) } })) as any;
+    const result = await probePaymentChallenge('https://probe.invalid/api');
+    assert.equal(result.kind, 'error');
+    assert.equal(result.error, 'Payment header exceeds size limit', "the paid path's own cap wording");
+    assert.equal(result.challenge, undefined, 'an oversized payload is never handed to the inspector');
+  });
+
+  it('a 402 with no payment-required header falls back to the bounded BODY read (the paid probe parses the body then)', async () => {
+    const payload = { x402Version: 2, accepts: [{ scheme: 'exact', network: 'eip155:8453', amount: '10000', payTo: '0xabc' }] };
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify(payload), { status: 402, headers: { 'content-type': 'application/json' } })) as any;
+    const result = await probePaymentChallenge('https://probe.invalid/api');
+    assert.equal(result.kind, 'live_402', 'a 402 whose body carries the challenge object classifies live');
+    assert.equal(result.challenge.accepts[0].network, 'eip155:8453');
+  });
+
+  it('an oversized body on a header-less 402 is refused as an error outcome (bounded read, never read on)', async () => {
+    globalThis.fetch = (async () => new Response('a'.repeat(65537), { status: 402 })) as any;
+    const result = await probePaymentChallenge('https://probe.invalid/api');
+    assert.equal(result.kind, 'error');
+    assert.equal(result.error, 'Payment response exceeds size limit');
+    assert.equal(result.challenge, undefined);
   });
 });

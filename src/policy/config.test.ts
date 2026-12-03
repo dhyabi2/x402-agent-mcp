@@ -3,7 +3,7 @@ import { afterEach, after, it } from 'node:test';
 import { mkdtempSync, writeFileSync, rmSync, chmodSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadPolicyConfig, getPolicyEngine, resolveTrustLevel, DEFAULT_POLICY_CONFIG } from './config.js';
+import { loadPolicyConfig, getPolicyEngine, resolveTrustLevel, buildPolicyContext, DEFAULT_POLICY_CONFIG, defaultPolicyConfig } from './config.js';
 import type { PolicyConfig } from './types.js';
 import { clearDirectoryCache } from '../directory.js';
 
@@ -685,17 +685,20 @@ it('malformed liveness blocks fail closed (CONFIG_INVALID) — every validation 
 // ---------------------------------------------------------------------------
 
 it('a trailing-* wildcard paths entry validates clean — the operator config shape that exposed #36', () => {
-  // The LIVE operator shape: svm402.com advertises /price/{address}; the
-  // operator reached for paths: ["/price/*"] and got a silently broken pin.
+  // Historical note (issue #50 rewording): this reproduces the LIVE operator
+  // shape from the #36 era — the operator pinned a trailing-`*` wildcard
+  // paths: ["/holdcheck/*"] on their address-token service and got a
+  // silently broken pin. (Which concrete route that service served has since
+  // rotated; the string stays as the synthetic wildcard example here.)
   process.env.POLICY_CONFIG_PATH = configFile('liveness-wildcard.json', validFileJson({
-    liveness: { allowlist: [{ base_url: 'https://svm402.com', paths: ['/price/*'] }] },
+    liveness: { allowlist: [{ base_url: 'https://svm402.com', paths: ['/holdcheck/*'] }] },
   }));
   const state = loadPolicyConfig();
   assert.deepEqual(state.configErrors, [], 'the live operator config shape must load with config_valid: true');
   assert.deepEqual(state.config.liveness, {
     require_fresh_402: true,
     max_age_seconds: 3600,
-    allowlist: [{ base_url: 'https://svm402.com', paths: ['/price/*'] }],
+    allowlist: [{ base_url: 'https://svm402.com', paths: ['/holdcheck/*'] }],
   });
 
   // A literal path keeps validating clean, alongside a wildcard.
@@ -732,7 +735,7 @@ it('a config mixing a wildcard with an invalid paths variant lands fail-closed: 
     liveness: {
       require_fresh_402: true,
       allowlist: [
-        { base_url: 'https://svm402.com', paths: ['/price/*'] },
+        { base_url: 'https://svm402.com', paths: ['/holdcheck/*'] },
         { base_url: 'https://bad.example', paths: ['/a/*/b'] },
       ],
     },
@@ -790,4 +793,219 @@ it('buildPolicyContext supplies the liveness verdict (injected clock; directory 
   const stranger = buildPolicyContext('https://stranger.example/api', 'base', 'USDC', 0.1, { now: NOW });
   assert.equal(stranger.endpointLiveness?.ok, true, 'a non-catalog host is INERT in seed mode (L3)');
   assert.equal(stranger.endpointLiveness?.status, 'never_probed');
+});
+
+// ---------------------------------------------------------------------------
+// Issue #66 stage A — policy profiles (X402_POLICY_PROFILE).
+// Stage boundary: the DEFAULT stays permissive; the compat proof is the
+// deep-equality assertions against defaultPolicyConfig() below.
+// ---------------------------------------------------------------------------
+
+it("#66: X402_POLICY_PROFILE unset loads a config that deep-equals defaultPolicyConfig() (the compat proof)", () => {
+  delete process.env.X402_POLICY_PROFILE;
+  const state = loadPolicyConfig();
+  assert.deepEqual(state.configErrors, []);
+  assert.deepEqual(state.config, defaultPolicyConfig());
+});
+
+it("#66: the permissive profile IS the compat default — no overlay field changes anything", () => {
+  process.env.X402_POLICY_PROFILE = 'permissive';
+  assert.deepEqual(loadPolicyConfig().config, defaultPolicyConfig());
+});
+
+it("#66: strict refuses unknown services, turns the anomaly gate on, flips recipients to allowlist, and caps directory rows at the low line", () => {
+  process.env.X402_POLICY_PROFILE = 'strict';
+  const state = loadPolicyConfig();
+  assert.deepEqual(state.configErrors, []);
+  assert.equal(state.config.services.unknown.action, 'deny');
+  assert.equal(state.config.anomaly.enabled, true);
+  assert.equal(state.config.recipients.mode, 'allowlist');
+  assert.equal(state.config.services.discovered.action, 'allow');
+  assert.equal(state.config.services.discovered.maxPerRequest, 0.05);
+});
+
+it("#66: standard keeps unknown hosts payable only under the low per-call price and turns the anomaly gate on", () => {
+  process.env.X402_POLICY_PROFILE = 'standard';
+  const state = loadPolicyConfig();
+  assert.deepEqual(state.configErrors, []);
+  assert.equal(state.config.services.unknown.action, 'allow');
+  assert.equal(state.config.services.unknown.maxPerRequest, 0.05);
+  assert.equal(state.config.anomaly.enabled, true);
+  // Post-merge review (#86): standard is "otherwise like strict" — the
+  // recipient gate flips to allowlist here too, so the first payment to a new
+  // recipient is refused until the operator lists payees (no approval channel).
+  assert.equal(state.config.recipients.mode, 'allowlist');
+});
+
+it("#66: anomaly.enabled is turned on only INSIDE strict/standard — never in the permissive default", () => {
+  for (const profile of ['permissive', undefined]) {
+    if (profile === undefined) delete process.env.X402_POLICY_PROFILE;
+    else process.env.X402_POLICY_PROFILE = profile;
+    assert.equal(loadPolicyConfig().config.anomaly.enabled, false);
+  }
+  process.env.X402_POLICY_PROFILE = 'standard';
+  assert.equal(loadPolicyConfig().config.anomaly.enabled, true);
+  process.env.X402_POLICY_PROFILE = 'strict';
+  assert.equal(loadPolicyConfig().config.anomaly.enabled, true);
+});
+
+it("#66: every shipped profile cap is min()-ed against the legacy caps (non-widening)", () => {
+  for (const profile of ['strict', 'standard']) {
+    delete process.env.MAX_PAYMENT_PER_CALL;
+    delete process.env.MAX_DAILY_SPEND;
+    process.env.X402_POLICY_PROFILE = profile;
+    const state = loadPolicyConfig();
+    assert.ok(state.config.payments.maxPerRequest <= 0.5, `${profile}: payments.maxPerRequest must not exceed the legacy cap`);
+    assert.ok(state.config.payments.maxDaily <= 10.0, `${profile}: payments.maxDaily must not exceed the legacy cap`);
+    for (const level of ['unknown', 'discovered'] as const) {
+      const cap = state.config.services[level].maxPerRequest;
+      if (cap !== undefined) assert.ok(cap <= 0.5, `${profile}: services.${level}.maxPerRequest must not exceed the legacy cap`);
+    }
+  }
+});
+
+it("#66: a raised legacy cap cannot lift a profile above its line — min() holds the 0.5/10.0 boundary (permissive stays compat)", () => {
+  process.env.MAX_PAYMENT_PER_CALL = '5';
+  process.env.MAX_DAILY_SPEND = '50';
+  for (const profile of ['strict', 'standard']) {
+    process.env.X402_POLICY_PROFILE = profile;
+    const state = loadPolicyConfig();
+    assert.equal(state.config.payments.maxPerRequest, 0.5, `${profile}: the profile line must hold under MAX_PAYMENT_PER_CALL=5`);
+    assert.equal(state.config.payments.maxDaily, 10.0, `${profile}: the profile line must hold under MAX_DAILY_SPEND=50`);
+  }
+  // permissive is the compat profile: the operator's legacy caps pass through untouched
+  process.env.X402_POLICY_PROFILE = 'permissive';
+  assert.deepEqual(loadPolicyConfig().config, defaultPolicyConfig());
+});
+
+it("#66: an invalid profile value fails closed — configErrors non-empty, payments disabled, evaluate() DENYs", () => {
+  process.env.X402_POLICY_PROFILE = 'bogus';
+  const state = loadPolicyConfig();
+  assert.ok(state.configErrors.length > 0, 'an invalid profile value must produce a config error');
+  assert.ok(state.configErrors.some((e) => e.includes("X402_POLICY_PROFILE")), 'the error must name the variable');
+  assert.equal(state.config.payments.enabled, false);
+  const result = getPolicyEngine().evaluate(discoveredCtx);
+  assert.equal(result.decision, 'DENY');
+  assert.ok(result.reasons.some((r) => r.code === 'CONFIG_INVALID'));
+  assert.ok(result.reasons.some((r) => r.code === 'PAYMENTS_DISABLED'));
+  // Free tools never consult the policy config — the failure is confined to
+  // the payment path by construction (this suite imports no paying code).
+});
+
+// ---------------------------------------------------------------------------
+// Issue #66 stage A — requirement 7: a policy file ALWAYS overrides the
+// profile. The full chain (config.ts decision 3, extended):
+//   legacy env (default source) < profile overlay < POLICY_CONFIG_PATH < X402_POLICY_*.
+// ---------------------------------------------------------------------------
+
+it("#66: a policy file overrides the profile — services re-take the file's content", () => {
+  process.env.X402_POLICY_PROFILE = 'strict';
+  process.env.POLICY_CONFIG_PATH = configFile('file-over-profile.json', validFileJson({
+    services: { unknown: { action: 'allow' }, discovered: { action: 'allow', maxPerRequest: 0.25 } },
+    recipients: { mode: 'change-detect' },
+  }));
+  const state = loadPolicyConfig();
+  assert.deepEqual(state.configErrors, []);
+  assert.equal(state.config.services.unknown.action, 'allow', 'the file re-allows unknown hosts over the strict profile deny');
+  assert.equal(state.config.services.discovered.maxPerRequest, 0.25, 'the file cap wins over the strict profile cap');
+  assert.equal(state.config.recipients.mode, 'change-detect', 'the file reverts the strict allowlist mode');
+});
+
+it("#66: a policy file's caps win over the profile caps", () => {
+  process.env.X402_POLICY_PROFILE = 'strict';
+  process.env.POLICY_CONFIG_PATH = configFile('file-caps.json', validFileJson({
+    payments: { enabled: true, maxPerRequest: 2, maxDaily: 20 },
+  }));
+  const state = loadPolicyConfig();
+  assert.deepEqual(state.configErrors, []);
+  assert.equal(state.config.payments.maxPerRequest, 2);
+  assert.equal(state.config.payments.maxDaily, 20);
+});
+
+it("#66: X402_POLICY_* env still wins over the file AND the profile (profile < file < env)", () => {
+  process.env.X402_POLICY_PROFILE = 'strict';
+  process.env.POLICY_CONFIG_PATH = configFile('env-over-file.json', validFileJson({
+    payments: { enabled: true, maxPerRequest: 2, maxDaily: 20 },
+  }));
+  process.env.X402_POLICY_MAX_PER_REQUEST = '1.5';
+  const state = loadPolicyConfig();
+  assert.deepEqual(state.configErrors, []);
+  assert.equal(state.config.payments.maxPerRequest, 1.5, 'env override beats both the file and the profile');
+  assert.equal(state.config.payments.maxDaily, 20, 'file value stands where env is silent — above the profile line');
+});
+
+// ---------------------------------------------------------------------------
+// Issue #66 stage A — requirement 6: directory rows never raise trust above
+// unknown in strict/standard. Permissive (the default) stays byte-identical
+// to today's derivation.
+// ---------------------------------------------------------------------------
+
+function directoryWith(baseUrl: string): string {
+  const p = join(tempDir(), 'endpoints.json');
+  writeFileSync(p, JSON.stringify({
+    endpoints: [{
+      name: 'DirSvc', description: '', base_url: baseUrl, chain: 'base', category: 'api', tags: [],
+      endpoints: [{ path: '/x', method: 'POST', price_usdc: '0.01', description: '' }],
+      source: 'seed',
+    }],
+    categories: [], last_updated: '2026-01-01',
+  }), 'utf8');
+  return p;
+}
+
+it("#66: a directory host is DISCOVERED under the permissive default and demoted to UNKNOWN under strict/standard", () => {
+  process.env.X402_DIRECTORY_PATH = directoryWith('https://dirsvc.example');
+  clearDirectoryCache();
+  delete process.env.X402_POLICY_PROFILE;
+  assert.equal(buildPolicyContext('https://dirsvc.example/x', 'base', 'USDC', 0.01).trustLevel, 'DISCOVERED', 'permissive: today\'s derivation, byte-identical');
+  process.env.X402_POLICY_PROFILE = 'strict';
+  assert.equal(buildPolicyContext('https://dirsvc.example/x', 'base', 'USDC', 0.01).trustLevel, 'UNKNOWN', 'strict: directory membership raises no trust');
+  process.env.X402_POLICY_PROFILE = 'standard';
+  assert.equal(buildPolicyContext('https://dirsvc.example/x', 'base', 'USDC', 0.01).trustLevel, 'UNKNOWN', 'standard: directory membership raises no trust');
+});
+
+it("#66: a POLICY_TRUSTED_HOSTS host stays TRUSTED under strict — the explicit policy entry exception", () => {
+  process.env.X402_DIRECTORY_PATH = directoryWith('https://dirsvc.example');
+  clearDirectoryCache();
+  process.env.POLICY_TRUSTED_HOSTS = 'dirsvc.example';
+  process.env.X402_POLICY_PROFILE = 'strict';
+  assert.equal(buildPolicyContext('https://dirsvc.example/x', 'base', 'USDC', 0.01).trustLevel, 'TRUSTED');
+});
+
+it("#66: POLICY_BLOCKED_HOSTS stays BLOCKED in every profile", () => {
+  process.env.X402_DIRECTORY_PATH = directoryWith('https://dirsvc.example');
+  clearDirectoryCache();
+  process.env.POLICY_BLOCKED_HOSTS = 'dirsvc.example';
+  for (const profile of ['permissive', 'strict', 'standard', undefined]) {
+    if (profile === undefined) delete process.env.X402_POLICY_PROFILE;
+    else process.env.X402_POLICY_PROFILE = profile;
+    assert.equal(buildPolicyContext('https://dirsvc.example/x', 'base', 'USDC', 0.01).trustLevel, 'BLOCKED', `profile=${profile ?? 'unset'}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Post-merge review (#86): an invalid X402_POLICY_PROFILE must be REPORTABLE
+// as invalid — the state carries the resolver message in profileError while
+// the fail-closed behaviour (CONFIG_INVALID, payments disabled) is unchanged.
+// resolvePolicyProfile still returns profile "strict" on the error path so no
+// code path reads permissive off a bad value; the new field is what the
+// startup log and x402_check_payment report from.
+// ---------------------------------------------------------------------------
+
+it('#86: a bad profile value sets profileError with the resolver message (alongside the unchanged fail-closed state)', () => {
+  process.env.X402_POLICY_PROFILE = 'bogus';
+  const state = loadPolicyConfig();
+  assert.equal(typeof state.profileError, 'string', 'profileError must carry the resolver message');
+  assert.ok(state.profileError!.includes("'bogus'"), 'the message must echo the raw value');
+  assert.ok(state.profileError!.startsWith('X402_POLICY_PROFILE='), 'the message must name the variable');
+  assert.equal(state.profile, 'strict', 'no code path reads permissive off a bad value (unchanged)');
+  assert.ok(state.configErrors.includes(state.profileError!), 'the same message fails the load closed');
+  assert.equal(state.config.payments.enabled, false, 'fail-closed behaviour is unchanged');
+});
+
+it('#86: a valid profile load carries no profileError', () => {
+  process.env.X402_POLICY_PROFILE = 'strict';
+  assert.equal(loadPolicyConfig().profileError, undefined);
+  delete process.env.X402_POLICY_PROFILE;
+  assert.equal(loadPolicyConfig().profileError, undefined);
 });

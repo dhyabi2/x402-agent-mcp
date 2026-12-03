@@ -117,9 +117,21 @@ it('failed rows without a published block, other chains and malformed rows are i
   );
   assert.equal(nanoSpentFromLedger(path, TODAY), 3n);
 });
-it('a failed row that carries a published block hash stays counted (the send may still confirm)', () => {
-  const path = ledger(row({ status: 'failed', amount_raw: '11' }), row({ amount_raw: '4' }));
-  assert.equal(nanoSpentFromLedger(path, TODAY), 15n);
+it('the shared counted-spend predicate decides: settled_unserved and authorized_unserved count, failed never does', () => {
+  const path = ledger(
+    row({ status: 'authorized_unserved', amount_raw: '11' }),
+    row({ status: 'settled_unserved', amount_raw: '20' }),
+    row({ status: 'failed', amount_raw: '100' }),
+    row({ amount_raw: '4' }),
+  );
+  assert.equal(nanoSpentFromLedger(path, TODAY), 35n);
+});
+it('a legacy authorized_unserved row with a past expires_at is released, exactly as isCountedSpend releases it', () => {
+  const path = ledger(
+    row({ status: 'authorized_unserved', amount_raw: '11', expires_at: '2000-01-01T00:00:00.000Z' }),
+    row({ amount_raw: '4' }),
+  );
+  assert.equal(nanoSpentFromLedger(path, TODAY), 4n);
 });
 it('a missing ledger is zero spend; an unreadable ledger fails closed', () => {
   configure();

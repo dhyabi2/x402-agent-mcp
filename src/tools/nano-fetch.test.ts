@@ -4,6 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const dir = mkdtempSync(join(tmpdir(), 'x402-nano-test-'));
+// The Nano leg pays only under an explicit mainnet mode — set BEFORE the env
+// capture so every afterEach restore keeps it (the casper-fetch suite pattern).
+process.env.X402_NETWORK_MODE = 'mainnet';
 const env = { ...process.env };
 process.env.PAYMENT_LOG_PATH = join(dir, 'ledger.jsonl');
 // Hermetic directory (issue #37 pattern): never read the operator's live endpoints.json.
@@ -169,7 +172,7 @@ it('no sender configured refuses with a configuration error, not a payment', asy
   assert.match(result.error, /NANO_RPC_URL, NANO_WALLET_ID and NANO_SOURCE_ACCOUNT not set/);
 });
 
-it('a send that confirms but is then refused by the server is recorded as spent, with the HTTP status', async () => {
+it('a send that confirms but is then refused by the server is recorded as settled_unserved (counted), with the HTTP status', async () => {
   enableNano(); recordingSender();
   globalThis.fetch = async (input: any, init?: any) => {
     const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
@@ -179,7 +182,7 @@ it('a send that confirms but is then refused by the server is recorded as spent,
   const result = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
   assert.equal(result.paid, true); assert.equal(result.accepted, false); assert.equal(result.status, 500);
   const row = ledgerRows().at(-1);
-  assert.equal(row.status, 'success'); assert.equal(row.http_status, 500); assert.equal(row.tx_hash, HASH);
+  assert.equal(row.status, 'settled_unserved'); assert.equal(row.http_status, 500); assert.equal(row.tx_hash, HASH);
 });
 
 it('policy recipient gate and probe vocabulary know Nano', () => {

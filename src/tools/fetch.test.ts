@@ -9,6 +9,7 @@ import bs58 from 'bs58';
 // Isolate the payment ledger BEFORE importing fetch.js (PAYMENT_LOG_PATH
 // pattern from casper-fetch.test.ts / payment-utils.rehydrate.test.ts).
 const dir = mkdtempSync(join(tmpdir(), 'x402-fetch-test-'));
+process.env.X402_NETWORK_MODE = 'mainnet'; // issue #59: these suites must name the MAINNET mode explicitly — set BEFORE the env capture so every afterEach restore keeps it
 const env = { ...process.env };
 process.env.PAYMENT_LOG_PATH = join(dir, 'ledger.jsonl');
 // Hermetic directory for trust derivation (#19): an empty temp directory keeps
@@ -142,8 +143,15 @@ it('default policy: the paid flow completes exactly as before (compat proof thro
   const result = await handler()({ url: 'https://compat-test.invalid/api' });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(parsed.status, 200, 'default policy must not refuse an ordinary payable request');
-  assert.equal(parsed.paid, true);
-  assert.equal(parsed.cost_usdc, 0.01);
+  // Issue #53: this flow is the UNSIGNED pass-through (the SDK never creates a
+  // payload for the asset-less offer) — nothing was signed. Issue #80: a
+  // response with nothing signed is a FREE response — paid:false (the pre-#80
+  // flow reported paid:true and wrote a success/0 row).
+  assert.equal(parsed.paid, false);
+  // Issue #53: nothing was signed, so the recorded
+  // cost reads 0 (a free endpoint is not spend); the pre-#53 code reported the
+  // probe estimate here.
+  assert.equal(parsed.cost_usdc, 0);
   assert.equal(parsed.policy_decision, undefined, 'ALLOW adds no policy keys to the success output');
 });
 
@@ -188,23 +196,41 @@ it('casper default policy: gate passes and the pre-existing budget check still g
 it('per-service parity control: a 200 settled response still records and rehydrates identically after a restart', async () => {
   process.env.MAX_PAYMENT_PER_CALL = '50';
   process.env.MAX_DAILY_SPEND = '50';
+  process.env.SOLANA_RPC_URL = RPC_SIM_URL;
   const host = 'parity-200-test.invalid';
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls++;
-    if (calls === 1) return probeChallengeFixed(); // probe: 402 with a $0.01 Solana offer
-    return new Response('{"result":"ok"}', { status: 200 }); // settled 200
+  const url = `https://${host}/api`;
+  // Post-#53 the settled amount must be a SIGNED amount, so this control
+  // drives the real bindable+signable flow (probe → attempt → signed retry)
+  // rather than the pre-#53 unsigned pass-through, which now records 0
+  // (nothing was signed → nothing spent).
+  let probes = 0, paidAttempts = 0, rpcCalls = 0, signedRetries = 0;
+  globalThis.fetch = (async (input: unknown, init: unknown) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
+    if (urlStr.startsWith(RPC_SIM_URL)) {
+      rpcCalls++;
+      return rpcSimResponse(await requestBodyText(input, init));
+    }
+    assert.equal(urlStr, url, 'no other endpoint call may happen');
+    // noSignatureHeader (has-semantics): true ⇔ a payment-signature is present.
+    if (noSignatureHeader(input, init)) {
+      signedRetries++;
+      return new Response('{"result":"ok"}', { status: 200 }); // the signed retry settles
+    }
+    if (probes === 0) { probes++; return chargeableSolanaChallenge(url); } // the free 402 probe
+    paidAttempts++;
+    return chargeableSolanaChallenge(url); // the paid attempt that gets signed
   }) as any;
-  const result = await handler()({ url: `https://${host}/api` });
+  const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(parsed.status, 200, 'the flow must reach the accounting block through a settled 200');
+  assert.equal(signedRetries, 1, 'the settlement is a signed payment (the post-#53 accounting input)');
 
   const store = await import('../policy/budget-store.js') as typeof import('../policy/budget-store.js'); // same instance fetch.js records into
   const inProcess = store.getPerServiceSpent(host);
   const restarted = await import(`../policy/budget-store.js?parity200=${++bust}`) as typeof import('../policy/budget-store.js'); // "restart": fresh module against the same ledger
   const rehydrated = restarted.getPerServiceSpent(host);
-  assert.equal(inProcess, 0.01, 'a 200 response must still be recorded in-process');
-  assert.equal(rehydrated, 0.01, 'a 200 response must rehydrate from the ledger after a restart');
+  assert.equal(inProcess, 0.01, 'a signed 200 settlement must still be recorded in-process at the signed amount');
+  assert.equal(rehydrated, 0.01, 'the signed amount must rehydrate from the ledger after a restart');
   assert.equal(inProcess, rehydrated, 'in-process and rehydrated per-service spend must be identical');
 });
 
@@ -299,31 +325,43 @@ function noSignatureHeader(input: unknown, init: unknown): boolean {
   return headers.has('payment-signature');
 }
 
-it('intent boundary: price raised between probe and paid challenge ⇒ abort before signing, structured refusal, no ledger success', async () => {
+it('intent boundary: price raised for the SIGNED leg is never paid above the probe\'s offer (the probe\'s challenge is the only signable thing)', async () => {
   process.env.MAX_PAYMENT_PER_CALL = '50';
   process.env.MAX_DAILY_SPEND = '50';
+  process.env.SOLANA_RPC_URL = RPC_SIM_URL;
   const url = 'https://price-raised-test.invalid/api';
-  let calls = 0;
+  let calls = 0, rpcCalls = 0;
   globalThis.fetch = (async (input: unknown, init: unknown) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
+    if (urlStr.startsWith(RPC_SIM_URL)) {
+      rpcCalls++;
+      return rpcSimResponse(await requestBodyText(input, init));
+    }
     calls++;
-    assert.equal(noSignatureHeader(input, init), false, 'a signature must never exist for a mismatched offer');
-    if (calls === 1) return bindableSolanaChallenge('10000', url); // probe: $0.01 offer
-    return bindableSolanaChallenge('20000', url);                  // paid leg: price doubled
+    if (calls === 1) return chargeableSolanaChallengeWith(url, '10000'); // probe: $0.01 offer
+    return chargeableSolanaChallengeWith(url, '20000');                  // the SIGNED leg: the seller raises the price
   }) as any;
   const before = ledgerLines();
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
-  assert.equal(calls, 2, 'probe + one paid attempt — the abort happens before any signed retry');
-  assert.equal(parsed.policy_decision, 'ALLOW', 'policy allowed; the intent boundary is what refused');
-  assert.deepEqual(parsed.reasons.map((r: any) => r.code), ['INTENT_UNAUTHORISED', 'OFFER_MISMATCH']);
-  assert.match(parsed.error, /payment-intent boundary/);
-  assert.match(parsed.reasons[1].message, /amount/, 'the drifted field is named');
-  for (const key of ['error', 'url', 'chain', 'estimated_cost_usdc', 'daily_spent_usdc', 'max_per_call', 'max_daily']) {
-    assert.ok(key in parsed, `refusal keeps the #19 key ${key}`);
-  }
+  // Issue #61: the SDK's first request rides the probe replay, so a raised
+  // challenge can only be served to the leg that ALREADY carries the signed
+  // probe-offer payment — there is no pre-signature observation left to
+  // mismatch (the pre-#61 OFFER_MISMATCH abort is structurally unreachable
+  // here). The raised-price leg settles as a FAILED attempt: nothing above
+  // the probe's offer was ever authorised, signed or counted.
+  assert.equal(calls, 2, 'probe + the SIGNED paid leg — the SDK\'s first request rides the replay, no unpaid leg touches the network');
+  assert.equal(rpcCalls, 1, 'payload creation ran (the authorised offer was signed)');
+  assert.equal(parsed.status, 402, 'the raised challenge surfaces as a failed settlement');
+  assert.equal(parsed.paid, false);
+  assert.equal(parsed.cost_usdc, 0, 'zero settled spend — the raised price was never paid');
+  assert.equal((parsed.selected_offer ?? {}).amount_atomic, '10000', 'the probe\'s offer stays the selection and the signed amount');
   const entries = ledgerLines().slice(before.length).map((l) => JSON.parse(l));
-  assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for an aborted payment');
-  assert.equal(entries.find((e: any) => e.url === url)?.status, 'failed', 'the aborted attempt is audited like any other failure');
+  assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for a raised-price attempt');
+  const failedRow = entries.find((e: any) => e.url === url);
+  assert.equal(failedRow?.status, 'failed', 'the failed attempt is audited like any other failure');
+  assert.equal(failedRow?.http_status, 402);
+  assert.equal(failedRow?.attempted_amount_usdc, 0.01, 'the audit trail names the probe\'s price as the attempted amount');
 });
 
 it('intent boundary: an offer with an unbindable amount/asset can never be paid (INTENT_UNAUTHORISED — amendment 1)', async () => {
@@ -371,8 +409,12 @@ it('intent boundary compat proof: an unpaid endpoint answers 200 directly — no
   assert.equal(calls, 2, 'the pass-through claim is proven: probe + direct 200');
   assert.equal(signatureSeen, false, 'no payment payload was ever created or attached');
   assert.equal(parsed.status, 200);
-  assert.equal(parsed.paid, true);
-  assert.equal(parsed.cost_usdc, 0.01);
+  // Issue #80: nothing was signed or sent — a free response is paid:false
+  // (the pre-#80 flow reported paid:true for this pass-through).
+  assert.equal(parsed.paid, false);
+  // Issue #53: nothing was signed in this pass-through — the recorded cost is
+  // 0 (pre-#53 this echoed the probe estimate).
+  assert.equal(parsed.cost_usdc, 0);
   assert.equal(parsed.policy_decision, undefined, 'ALLOW adds no policy keys to the success output');
 });
 
@@ -405,25 +447,60 @@ it('intent boundary: Casper payTo swapped between probe and payment ⇒ aborted 
   assert.equal(casperBudget.getDailySpent(), before, 'the intent hook runs BEFORE guardCasperPayments: no budget reserve happened');
 });
 
-it('intent boundary integration: an intent that expires before payload creation is refused at signing (INTENT_EXPIRED)', async () => {
+it('intent boundary integration: the intent TTL is enforced before any payload creation and the probe replay leaves no second challenge to race it', async () => {
   process.env.MAX_PAYMENT_PER_CALL = '50';
   process.env.MAX_DAILY_SPEND = '50';
-  process.env.X402_INTENT_TTL_MS = '1'; // 1 ms TTL — deterministic expiry once the paid leg arrives later
+  process.env.SOLANA_RPC_URL = RPC_SIM_URL;
   const url = 'https://intent-expiry-test.invalid/api';
   let calls = 0;
   globalThis.fetch = (async (input: unknown, init: unknown) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
+    if (urlStr.startsWith(RPC_SIM_URL)) return rpcSimResponse(await requestBodyText(input, init));
     calls++;
-    assert.equal(noSignatureHeader(input, init), false, 'an expired intent must never produce a signature');
-    if (calls > 1) await new Promise((r) => setTimeout(r, 10)); // let the TTL elapse before the paid challenge arrives
-    return bindableSolanaChallenge('10000', url);
+    if (noSignatureHeader(input, init)) return new Response('{"result":"ok"}', { status: 200 }); // the signed retry settles
+    return chargeableSolanaChallenge(url); // probe; the SDK's first request rides the replay, never a network leg
   }) as any;
   const before = ledgerLines();
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
-  assert.equal(calls, 2, 'probe + one paid attempt — expiry aborts inside the SDK hook');
-  assert.deepEqual(parsed.reasons.map((r: any) => r.code), ['INTENT_UNAUTHORISED', 'EXPIRED']);
-  const entries = ledgerLines().slice(before.length).map((l) => JSON.parse(l));
-  assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for an expired intent');
+  assert.equal(calls, 2, 'probe + the SIGNED paid leg — the SDK\'s first request rides the replay');
+  // Issue #61: the SDK's first request rides the probe replay — there is no
+  // seller-side observation between the gate and payload creation left for a
+  // TTL to race (the pre-#61 harness slept on the now-eliminated leg). The
+  // TTL itself stays enforced before any payload creation: the executor's
+  // validate+beginAttempt refuse an elapsed window BEFORE run() and the
+  // enforcement hook aborts INTENT_EXPIRED at payload time (executor.test.ts,
+  // deterministic injected clocks). The proof here is deterministic at the
+  // manager layer with an injected clock:
+  assert.equal(parsed.status, 200);
+  assert.equal(parsed.paid, true, 'payload creation within the TTL completes the payment exactly as before');
+  assert.equal(parsed.cost_usdc, 0.01);
+  const { createFromOffer, validate, _resetRegistryForTests } = await import('../payment-intent/manager.js');
+  _resetRegistryForTests();
+  const T0 = 1_760_000_000_000; // fixed clock for deterministic expiry proof
+  const allowDecision = { decision: 'ALLOW', reasons: [], limits: { trustLevel: 'UNKNOWN', maxPerRequest: 0.5, maxDaily: 10 } };
+  const expiry = createFromOffer({
+    decision: allowDecision as any,
+    url,
+    chain: 'solana',
+    token: 'USDC',
+    asset: BINDABLE_SOLANA_ASSET,
+    amountAtomic: '10000',
+    decimals: 6,
+    recipient: 'SoLWallet',
+    network: SOLANA_CAIP2,
+    scheme: 'exact',
+    amountUsdEstimate: 0.01,
+    ttlMs: 1,
+    now: T0,
+  });
+  assert.ok(expiry.ok, 'the intent binds under the same TTL config');
+  const vFresh = validate((expiry as any).intent, T0);
+  assert.ok(vFresh.valid, 'a freshly created intent validates (TTL not elapsed) — the fetch-level flow signs exactly this way');
+  const vExpired = validate((expiry as any).intent, T0 + 2);
+  const expiredCheck = vExpired as { valid: boolean; code?: string };
+  assert.ok(!expiredCheck.valid && expiredCheck.code === 'EXPIRED', 'the TTL logic refuses an elapsed window — the executor refuses such intents BEFORE any payload creation');
+  _resetRegistryForTests();
 });
 
 // ---------------------------------------------------------------------------
@@ -454,10 +531,16 @@ const BASE_PAYTO = '0x2222222222222222222222222222222222222222';
  * round-trip (the single mint-metadata fetch is answered by the simulated
  * RPC below). */
 function chargeableSolanaChallenge(requestUrl: string) {
+  return chargeableSolanaChallengeWith(requestUrl, '10000');
+}
+
+/** Same challenge with an explicit atomic amount (6-decimal USDC units) — used
+ * by the #53 signed-settlement baseline flows to parameterize the price. */
+function chargeableSolanaChallengeWith(requestUrl: string, amount: string) {
   const payload = JSON.stringify({
     x402Version: 2,
     resource: { url: requestUrl, description: '', mimeType: 'text/plain' },
-    accepts: [{ scheme: 'exact', network: SOLANA_CAIP2, asset: BINDABLE_SOLANA_ASSET, amount: '10000', payTo: CHARGE_PAYTO_B58, maxTimeoutSeconds: 60, extra: { name: 'USDC', feePayer: CHARGE_FEE_PAYER_B58, recentBlockhash: CHARGE_BLOCKHASH_B58 } }],
+    accepts: [{ scheme: 'exact', network: SOLANA_CAIP2, asset: BINDABLE_SOLANA_ASSET, amount, payTo: CHARGE_PAYTO_B58, maxTimeoutSeconds: 60, extra: { name: 'USDC', feePayer: CHARGE_FEE_PAYER_B58, recentBlockhash: CHARGE_BLOCKHASH_B58 } }],
   });
   return new Response('Payment Required', { status: 402, headers: { 'payment-required': b64url(payload) } });
 }
@@ -524,7 +607,7 @@ it('forced chain solana: a well-formed bindable offer binds an intent and the pa
   const result = await handler()({ url, chain: 'solana' });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1, 'a forced base/solana chain must still run the single free probe to observe the offer');
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(rpcCalls, 1, 'payload creation ran — the intent bound the offer instead of blocking it');
   assert.equal(signedRetries, 1, 'the payment was signed and retried — the regression refused exactly here');
   assert.equal(parsed.status, 200);
@@ -558,7 +641,7 @@ it('forced chain base: a well-formed bindable EVM offer binds an intent and the 
   const result = await handler()({ url, chain: 'base' });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1, 'forced base must observe the offer through the same single probe');
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(signedRetries, 1, 'the payment was signed — the forced-chain boundary did not refuse it');
   assert.equal(parsed.status, 200);
   assert.equal(parsed.paid, true);
@@ -656,7 +739,7 @@ it('auto-detect control: chain omitted still binds from the probe offer and comp
   const result = await handler()({ url }); // no chain — the auto-detect path drove this suite from the start
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1);
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(rpcCalls, 1);
   assert.equal(signedRetries, 1, 'auto-detect still signs and completes exactly as before');
   assert.equal(parsed.status, 200);
@@ -681,12 +764,18 @@ it('forced chain solana: an endpoint that does not charge (probe answers 200) pa
   const before = ledgerLines();
   const result = await handler()({ url, chain: 'solana' });
   const parsed = JSON.parse(result.content[0].text);
-  assert.equal(calls, 2, 'probe + paid fetch — a free endpoint under a forced chain is never refused');
+  // Issue #61: the settled (non-402) probe response is REPLAYED to the SDK's
+  // first request, so a free endpoint under a forced chain is one network
+  // request end-to-end; the SDK's response is the recorded 200 (no payload
+  // creation, no signature) — never refused.
+  assert.equal(calls, 1, 'the probe response itself settles the request — exactly one network contact');
   assert.equal(parsed.status, 200);
-  assert.equal(parsed.paid, true);
+  // Issue #80: a free response is not a payment — paid:false, and NO success
+  // row (the pre-#80 flow wrote a success/0 ledger row + reported paid:true).
+  assert.equal(parsed.paid, false);
   assert.equal(parsed.policy_decision, undefined, 'ALLOW adds no policy keys to the success output');
   const entries = ledgerLines().slice(before.length).map((l) => JSON.parse(l));
-  assert.equal(entries.find((e: any) => e.url === url)?.status, 'success');
+  assert.equal(entries.find((e: any) => e.url === url), undefined, 'a free response writes no payment row (issue #80)');
 });
 
 // ---------------------------------------------------------------------------
@@ -757,7 +846,7 @@ it('recipient allowlist: the matching probed recipient pays exactly as before (n
   const result = await handler()({ url, chain: 'solana' });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1);
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(rpcCalls, 1);
   assert.equal(signedRetries, 1, 'the listed recipient must still be signed and paid');
   assert.equal(parsed.status, 200);
@@ -817,15 +906,28 @@ const ANOMALY_ENABLED = {
   enabled: true, window: 20, warnZ: 2.0, denyZ: 3.0, minSamples: 5, seedFromDirectory: true, defaultTolerance: 2.0,
 };
 
-/** Grow the host's in-process baseline through REAL settlements (probe 402 +
- * settled 200), so the baseline provably comes from the fetch.ts accounting
- * guard — no ledger pre-writing, no rehydration-timing dependence. */
+/** Grow the host's in-process baseline through REAL SIGNED settlements (probe
+ * 402 → signed retry 200 — two network contacts per settlement under the #61
+ * probe replay: the SDK's first request is answered from the probe's bytes so
+ * the paid-attempt leg never reaches the network). Post-#53 a bare
+ * pass-through 200-after-probe records 0 spend (nothing was signed), so
+ * baseline samples must come from bindable, signed settlements — the atomic
+ * amount of the i-th probe (the only contact that serves a challenge) is
+ * probeAmounts[i]. No ledger pre-writing, no rehydration-timing dependence. */
 async function growBaseline(url: string, probeAmounts: string[]) {
-  let calls = 0;
-  globalThis.fetch = (async (input: unknown) => {
-    calls++;
-    if (calls % 2 === 1) return probeChallengeAmount(probeAmounts[Math.floor(calls / 2)]);
-    return new Response('{"result":"ok"}', { status: 200 }); // settled 200
+  process.env.SOLANA_RPC_URL = RPC_SIM_URL; // only the mint-metadata fetch is simulated
+  let unsignedChallenges = 0;
+  globalThis.fetch = (async (input: unknown, init: unknown) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
+    if (urlStr.startsWith(RPC_SIM_URL)) {
+      return rpcSimResponse(await requestBodyText(input, init));
+    }
+    if (noSignatureHeader(input, init)) {
+      return new Response('{"result":"ok"}', { status: 200 }); // the signed retry settles
+    }
+    const amount = probeAmounts[unsignedChallenges] ?? probeAmounts[probeAmounts.length - 1];
+    unsignedChallenges++;
+    return chargeableSolanaChallengeWith(url, amount); // the probe binds the offer; the SDK's first request rides the #61 replay
   }) as any;
   for (let i = 0; i < probeAmounts.length; i++) {
     const r = await handler()({ url });
@@ -923,22 +1025,33 @@ it('price anomaly: a non-200 settled response never moves the baseline (same gua
 it('price anomaly: the compat default keeps the flow untouched — the spike pays as before (enabled false ⇒ no inputs, no refusal)', async () => {
   process.env.MAX_PAYMENT_PER_CALL = '50';
   process.env.MAX_DAILY_SPEND = '50';
+  process.env.SOLANA_RPC_URL = RPC_SIM_URL;
   // No POLICY_CONFIG_PATH ⇒ the behavior-compat default (anomaly disabled).
   const store = await import('../policy/anomaly-store.js') as typeof import('../policy/anomaly-store.js');
   const host = 'anomaly-compat-test.invalid';
   const url = `https://${host}/api`;
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls++;
-    if (calls === 1) return probeChallengeAmount('50000'); // a $0.05 spike offer
-    return new Response('{"result":"ok"}', { status: 200 });
+  // Post-#53 the stored settled amount must be the SIGNED amount, so the
+  // settlement here is a real bindable+signed $0.50 payment (50000 atomic) —
+  // not the unsigned pass-through, which records 0 spend now.
+  let unsignedChallenges = 0;
+  globalThis.fetch = (async (input: unknown, init: unknown) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
+    if (urlStr.startsWith(RPC_SIM_URL)) {
+      return rpcSimResponse(await requestBodyText(input, init));
+    }
+    if (noSignatureHeader(input, init)) {
+      return new Response('{"result":"ok"}', { status: 200 });
+    }
+    unsignedChallenges++;
+    return chargeableSolanaChallengeWith(url, '50000'); // probe AND paid attempt: the same $0.50 offer
   }) as any;
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(parsed.status, 200);
   assert.equal(parsed.paid, true);
+  assert.equal(parsed.cost_usdc, 0.05, 'the recorded cost is the SIGNED amount');
   assert.equal(parsed.policy_decision, undefined, 'ALLOW adds no policy keys to the success output');
-  // The settled amount still feeds the (ungated) baseline writer so a later
+  // The signed amount still feeds the (ungated) baseline writer so a later
   // opt-in rehydrates the history — but reads stay gated on enabled.
   assert.deepEqual(store.getBaseline(host)!.samples, [0.05]);
 });
@@ -1034,7 +1147,7 @@ it('multi-EVM: opted-in polygon pays end-to-end — the registered scheme is eip
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1, 'auto-detect ran the single free probe');
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(signedRetries, 1, 'the payment was signed on polygon and retried');
   assert.deepEqual(signedNetworks, [POLYGON_CAIP2], 'the SIGNED payload binds eip155:137 — not base');
   assert.equal(parsed.status, 200);
@@ -1071,7 +1184,7 @@ it('multi-EVM: forced chain polygon still probes-and-observes the offer (the #25
   const result = await handler()({ url, chain: 'polygon' });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1, 'a forced polygon chain must still run the single free probe');
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(signedRetries, 1, 'the payment was signed and completed — the new aliases enjoy the same forced-chain semantics');
   assert.equal(parsed.status, 200);
   assert.equal(parsed.paid, true);
@@ -1109,26 +1222,45 @@ it('multi-EVM: a forced chain contradicting the offered network aborts BEFORE an
   assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for the contradicted offer');
 });
 
-it('multi-EVM drift: the probe binds base but the paid leg serves a polygon-only challenge — aborted before any signature', async () => {
+it('multi-EVM drift: the probe binds base but the paid leg serves a polygon-only challenge — the drift is never signed, the send counts as unknown', async () => {
   process.env.MAX_PAYMENT_PER_CALL = '50';
   process.env.MAX_DAILY_SPEND = '50';
   process.env.EVM_PRIVATE_KEY = `0x${'11'.repeat(32)}`;
   const url = 'https://multi-evm-drift-test.invalid/api';
-  let calls = 0;
+  let calls = 0, signedCalls = 0;
   globalThis.fetch = (async (input: unknown, init: unknown) => {
     calls++;
-    assert.equal(noSignatureHeader(input, init), false, 'a signature must never exist for the drifted offer');
-    if (calls === 1) return chargeableEvmChallenge(url, BASE_CAIP2, BASE_USDC_ADDRESS); // probe binds eip155:8453
-    return chargeableEvmChallenge(url, POLYGON_CAIP2, POLYGON_USDC_ADDRESS); // paid leg: eip155:137 only — no registered scheme matches
+    if (noSignatureHeader(input, init)) {
+      signedCalls++;
+      // Issue #61: the SDK's first request rides the probe replay, so the
+      // AUTHORISED base offer is legitimately signed and this signed request
+      // is sent. The drift appears only on the SIGNED leg's re-challenge —
+      // and must never bind: a signature for the polygon offer never exists.
+      assert.equal(signatureHeaderNetwork(input, init), BASE_CAIP2, 'the signed payload stays the probe-observed base offer — never a swap to the drifted polygon one');
+      return chargeableEvmChallenge(url, POLYGON_CAIP2, POLYGON_USDC_ADDRESS); // the drifted re-challenge
+    }
+    return chargeableEvmChallenge(url, BASE_CAIP2, BASE_USDC_ADDRESS); // probe binds eip155:8453
   }) as any;
   const before = ledgerLines();
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
-  assert.equal(calls, 2, 'probe + one paid attempt — the abort precedes any signed retry');
-  assert.match(parsed.error, /x402 payment failed/, 'the SDK refuses to select an unregistered network');
+  assert.equal(calls, 2, 'probe + one paid attempt — the abort precedes any retry against the drifted offer');
+  assert.equal(signedCalls, 1, 'exactly one signed request — the drifted polygon challenge was never paid');
+  assert.equal(parsed.status, 402, 'the drifted re-challenge surfaces as the paid leg’s answer');
+  // Issue #54 (acceptance test 6 rejection control): the seller answered the
+  // signed base payment with a fresh 402 challenge BEFORE settlement — a
+  // clear pre-settlement refusal: nothing counts, and paid stays false.
+  assert.equal(parsed.paid, false);
+  assert.equal(parsed.authorization_sent, true, 'a payload WAS sent — the refusal is at the seller');
+  assert.equal(parsed.served, false);
+  assert.equal(parsed.cost_usdc, 0);
   const entries = ledgerLines().slice(before.length).map((l) => JSON.parse(l));
   assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for the drifted offer');
-  assert.equal(entries.find((e: any) => e.url === url)?.status, 'failed', 'the aborted attempt is audited like any other failure');
+  const row = entries.find((e: any) => e.url === url);
+  assert.equal(row?.status, 'failed', 'a 402 re-challenge is a refusal, not a send — failed/0');
+  assert.equal(row?.amount_usdc, 0);
+  assert.equal(row?.http_status, 402);
+  assert.equal(row?.attempted_amount_usdc, 0.01);
 });
 
 // ---------------------------------------------------------------------------
@@ -1219,7 +1351,7 @@ it('liveness gate: a pinned row with a FRESH live_402 record pays end-to-end (ga
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(probes, 1);
-  assert.equal(paidAttempts, 1);
+  assert.equal(paidAttempts, 0, 'issue #61: the SDK\'s first request rides the probe replay — it never touches the network');
   assert.equal(rpcCalls, 1, 'payload creation ran — the liveness recheck passed at signing time');
   assert.equal(signedRetries, 1, 'the payment was signed and settled');
   assert.equal(parsed.status, 200);
@@ -1289,7 +1421,9 @@ it('liveness gate OFF (require_fresh_402: false): the flow is unchanged for a ca
   const result = await handler()({ url: `https://${host}/api` });
   const parsed = JSON.parse(result.content[0].text);
   assert.equal(parsed.status, 200, 'with the gate off, today’s behaviour is unchanged (L3 / L10 escape hatch)');
-  assert.equal(parsed.paid, true);
+  // Issue #80: the gate-off flow settles 200 with nothing signed (the legacy
+  // asset-less offer) — a free response is paid:false.
+  assert.equal(parsed.paid, false);
   assert.equal(parsed.policy_decision, undefined);
 });
 
@@ -1313,12 +1447,20 @@ it('explicit allowlist: [] (strict mode) DENIES every off-list host with ENDPOIN
   assert.deepEqual(ledgerLines(), before);
 });
 
-it('signing-time recheck (L9): a record that goes stale between the gate and the signature aborts INTENT_ENDPOINT_NOT_LIVE — no signature exists', async () => {
+it('signing-time recheck (L9): the record must be live when payload creation runs — a stale record refuses before the payment machinery engages', async () => {
   process.env.MAX_PAYMENT_PER_CALL = '50';
   process.env.MAX_DAILY_SPEND = '50';
   process.env.SOLANA_RPC_URL = RPC_SIM_URL;
   const host = 'recheck-stale.invalid';
-  writeLivenessDirectory([seedLiveEntry(`https://${host}`, 60_000)]); // fresh at gate time
+  // Record ALREADY stale (2h old) under the 3600 s default: the verdict is
+  // refused at the FIRST derivation. Issue #61: the replay removes the
+  // seller-side window between the gate and payload creation (the pre-#61
+  // harness flipped the record inside the now-eliminated SDK-unpaid leg), so
+  // the deterministic fetch-level assertion is: a not-live endpoint refuses
+  // ENDPOINT_NOT_LIVE and payload creation (with its RPC touch) never runs.
+  // The recheck itself (the same derivation, re-run at payload time inside
+  // the enforcement hook) stays wired and is proven at the executor layer.
+  writeLivenessDirectory([seedLiveEntry(`https://${host}`, 7_200_000)]);
   const url = `https://${host}/api`;
   let calls = 0;
   let signatureSeen = false;
@@ -1330,27 +1472,20 @@ it('signing-time recheck (L9): a record that goes stale between the gate and the
       return rpcSimResponse(await requestBodyText(input, init));
     }
     if (noSignatureHeader(input, init)) signatureSeen = true;
-    if (calls === 1) return chargeableSolanaChallenge(url); // probe — gate will ALLOW (fresh record)
-    // Paid leg: the record ages out BETWEEN the gate and the signature.
-    writeLivenessDirectory([seedLiveEntry(`https://${host}`, 7_200_000)]);
-    return chargeableSolanaChallenge(url);
+    return chargeableSolanaChallenge(url); // bindable, but the flow must refuse before any payment machinery
   }) as any;
   let rpcCallsMarker = 0;
   const before = ledgerLines();
   const result = await handler()({ url });
   const parsed = JSON.parse(result.content[0].text);
-  assert.equal(calls, 2, 'probe + one paid attempt — the abort lands before any signed retry');
+  assert.equal(calls, 1, 'only the probe may run — the refused endpoint never reaches the payment layer');
   assert.equal(signatureSeen, false, 'no signature was ever created');
   assert.equal(rpcCallsMarker, 0, 'payload creation (and its RPC touch) never ran');
-  assert.equal(parsed.policy_decision, 'ALLOW', 'policy allowed at the gate — the RECHECK is what refused at signing');
-  assert.deepEqual(parsed.reasons.map((r: any) => r.code), ['INTENT_UNAUTHORISED', 'ENDPOINT_NOT_LIVE']);
-  assert.match(parsed.error, /payment-intent boundary/);
-  for (const key of ['error', 'url', 'chain', 'estimated_cost_usdc', 'daily_spent_usdc', 'max_per_call', 'max_daily']) {
-    assert.ok(key in parsed, `refusal keeps the #19 key ${key}`);
-  }
+  assert.equal(parsed.policy_decision, 'DENY', 'the not-live verdict refuses before the payment layer');
+  assert.deepEqual(parsed.reasons.map((r: any) => r.code), ['ENDPOINT_NOT_LIVE']);
+  assert.match(parsed.reasons[0].message, /max_age_seconds/, 'the refusal names the staleness bound');
   const entries = ledgerLines().slice(before.length).map((l) => JSON.parse(l));
-  assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for an aborted payment');
-  assert.equal(entries.find((e: any) => e.url === url)?.status, 'failed', 'the aborted attempt is audited like any other failure');
+  assert.ok(!entries.some((e: any) => e.url === url && e.status === 'success'), 'no ledger success for a not-live endpoint');
 });
 
 // ---------------------------------------------------------------------------
