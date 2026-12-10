@@ -347,6 +347,22 @@ it('a paid Nano response that is JSON still comes back only as untrusted text; a
   assert.ok(!JSON.stringify(stripUntrustedDeep(parsed)).includes(MARKER), 'the marker appears nowhere outside untrusted');
 });
 
+it('a seller receipt header carrying instructions appears only under untrusted.receipt, never at the top level', async () => {
+  enableNano('0.001', '1'); recordingSender();
+  globalThis.fetch = async (input: any, init?: any) => {
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    if (headers.get('payment-signature')) return new Response('ok', { status: 200, headers: { 'payment-response': INSTRUCTIONS } });
+    return challenge();
+  };
+  const parsed = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
+  assert.equal(parsed.paid, true);
+  assert.equal(parsed.payment_receipt, undefined, 'no top-level receipt');
+  assert.equal(parsed.receipt_verified, false);
+  assert.equal(typeof parsed.receipt_note, 'string');
+  assert.ok(parsed.untrusted.receipt.text.includes(INSTRUCTIONS), 'the receipt is kept as data under untrusted');
+  assert.ok(!JSON.stringify(stripUntrustedDeep(parsed)).includes(MARKER), 'the marker appears nowhere outside untrusted');
+});
+
 it('a paid Nano body over the untrusted cap is truncated with an explicit marker', async () => {
   enableNano('0.001', '1'); recordingSender(); process.env.X402_MAX_UNTRUSTED_CHARS = '50';
   paidSeller(200, 'A'.repeat(300));
