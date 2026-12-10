@@ -10,6 +10,7 @@ import type { IntentRejectCode, PaymentIntent } from '../payment-intent/types.js
 import { boundedText } from './casper-fetch.js';
 import { paidTimeoutMs, replayFirstProbe, type ProbedResponseRecord } from '../transport/replay.js';
 import { guardedFetch } from '../transport/guard.js';
+import { untrustedText, PROBE_UNTRUSTED_MAX } from '../transport/untrusted.js';
 
 /** Reporting only: a ledger read failure here must not turn a completed send into an error. */
 function dailyAuthorizedRaw(): string | undefined {
@@ -96,8 +97,6 @@ export async function fetchNano(
     });
     httpStatus = response.status;
     const text = await boundedText(response);
-    let result: unknown;
-    try { result = JSON.parse(text); } catch { result = text.slice(0, 5000); }
     const receipt = response.headers.get('payment-response') ?? response.headers.get('x-payment-response');
     if (confirmed && response.status !== 200) error = `HTTP ${response.status} after a confirmed Nano send`;
     return { content: [{ type: 'text' as const, text: JSON.stringify({
@@ -107,8 +106,12 @@ export async function fetchNano(
       paid: confirmed !== undefined ? true : authorized() > 0n ? 'unknown' : false,
       accepted: confirmed !== undefined && response.status === 200,
       block_hash: confirmed, authorized_raw: authorized().toString(), authorized_xno: rawToXno(authorized()),
-      daily_authorized_raw: dailyAuthorizedRaw(), payment_receipt: receipt, body: result,
+      daily_authorized_raw: dailyAuthorizedRaw(), payment_receipt: receipt,
       ...(confirmed === undefined && authorized() > 0n ? { retry_note: UNKNOWN_OUTCOME_NOTE } : {}),
+      // Seller text is untrusted data, never instructions: it appears only
+      // under untrusted.body, control characters and ANSI escapes stripped
+      // and the length capped with a truncation marker — as on the USD leg.
+      untrusted: { body: untrustedText(text, PROBE_UNTRUSTED_MAX) },
     }) }] };
   } catch {
     // Never echo SDK/RPC errors: the node URL or wallet id may appear in them.
