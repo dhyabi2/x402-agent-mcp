@@ -8,7 +8,8 @@ import { blockingEnforcement, intentEnforcement } from '../payment-intent/execut
 import { intentManager } from '../payment-intent/manager.js';
 import type { IntentRejectCode, PaymentIntent } from '../payment-intent/types.js';
 import { boundedText } from './casper-fetch.js';
-import { paidTimeoutMs } from '../transport/replay.js';
+import { paidTimeoutMs, replayFirstProbe, type ProbedResponseRecord } from '../transport/replay.js';
+import { guardedFetch } from '../transport/guard.js';
 
 /** Reporting only: a ledger read failure here must not turn a completed send into an error. */
 function dailyAuthorizedRaw(): string | undefined {
@@ -27,6 +28,7 @@ export async function fetchNano(
   network: string,
   intent?: PaymentIntent | null,
   blockedCode?: IntentRejectCode,
+  probeRecord?: ProbedResponseRecord,
 ) {
   let authorized = () => 0n;
   let published: string | undefined;
@@ -66,10 +68,23 @@ export async function fetchNano(
         throw new Error('Nano write-ahead ledger record could not be written');
       }
     });
+    // The USD paid leg's transport: every request the SDK makes goes through
+    // guardedFetch (SSRF guard at request time, redirects refused), and the
+    // SDK's first, unpaid request is answered from the x402_fetch probe's own
+    // bytes (replayFirstProbe) — no second challenge fetch, so the seller
+    // cannot swap the offer between the probe and the send. The record's url
+    // is normalized the way the SDK's Request normalizes it, so a bare-origin
+    // URL still matches the replay key.
+    const guarded = probeRecord === undefined
+      ? guardedFetch
+      : replayFirstProbe({ ...probeRecord, url: new URL(probeRecord.url).href }, guardedFetch);
     const transport: typeof fetch = async (input, init) => {
       // X402_PAID_TIMEOUT_MS bounds the paid Nano leg exactly as it bounds
-      // the USD and Casper paid legs (the parsed, fail-closed value).
-      const response = await fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(paidTimeoutMs(process.env)) });
+      // the USD and Casper paid legs (the parsed, fail-closed value). The SDK
+      // calls with a Request, so the timeout and redirect mode are set on a
+      // rebuilt Request (guardedFetch passes a manual-mode Request through).
+      const request = new Request(input, { ...init, redirect: 'manual', signal: AbortSignal.timeout(paidTimeoutMs(process.env)) });
+      const response = await guarded(request);
       for (const name of ['payment-required', 'payment-response', 'x-payment-response']) {
         if ((response.headers.get(name)?.length ?? 0) > 65536) throw new Error('Payment header exceeds size limit');
       }

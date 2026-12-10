@@ -125,7 +125,7 @@ Check the payment ledger for an entry with `currency: "wCSPR"` and an exact `amo
 
 Nano endpoints advertise the CAIP-2 network `nano:mainnet` with `scheme: "exact"`, `asset: "XNO"` and a checksummed `nano_` `payTo`. Nano is feeless and settles in the native currency; amounts are exact integer **raw** (1 XNO = 10^30 raw, uint128), handled as BigInt end to end. A `payTo` with a bad checksum is rejected, never repaired.
 
-Nano has no off-chain authorization a facilitator could settle later, so the payment *is* the send: `x402_fetch` publishes a send block for the offered amount to the offered `payTo` through your node's wallet RPC (the node holds the key), waits until the block is confirmed and matches the requested source, destination and amount, and retries the request with the payload `{ "blockHash": "<64 hex>" }`.
+Nano has no off-chain authorization a facilitator could settle later, so the payment *is* the send: `x402_fetch` publishes a send block for the offered amount to the offered `payTo` through your node's wallet RPC (the node holds the key), waits until the block is confirmed and matches the requested source, destination and amount, and retries the request with the payload `{ "blockHash": "<64 hex>" }`. As on the USD legs, the SDK's first request is answered from the free probe's own bytes (no second challenge fetch, so the offer cannot change between the probe and the send), and the paid retry goes through the same SSRF guard as the probe (private hosts refused at request time, redirects refused).
 
 | Env var | Default | Description |
 |---------|---------|-------------|

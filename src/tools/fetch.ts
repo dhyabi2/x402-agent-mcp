@@ -1065,7 +1065,10 @@ export function registerFetchTool(server: McpServer): void {
         } catch (err: any) {
           return { content: [{ type: "text" as const, text: JSON.stringify({ error: err.message, url, chain: NANO_CHAIN }) }] };
         }
-        return fetchNano(url, method, args.body, sender, nanoNetwork, nanoIntent, nanoBlockedCode);
+        // The probe record rides into the Nano leg exactly as on the USD paid
+        // leg: the SDK's first request is replayed from it, and every request
+        // goes through guardedFetch.
+        return fetchNano(url, method, args.body, sender, nanoNetwork, nanoIntent, nanoBlockedCode, probeRecord);
       }
 
       // Issue #62: the ASSET-TABLE boundary. An offer's asset id must resolve

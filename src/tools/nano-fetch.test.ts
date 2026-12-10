@@ -93,7 +93,7 @@ it('auto-detected Nano offer is paid once with the confirmed block hash as the p
   assert.equal(sends[0].destination, PAY_TO); assert.equal(sends[0].amountRaw, 10n ** 27n);
   assert.deepEqual(seen[0].payload, { blockHash: HASH });
   assert.equal(seen[0].accepted.network, 'nano:mainnet');
-  assert.equal(calls(), 3); // probe, SDK 402, paid retry
+  assert.equal(calls(), 2); // probe, paid retry (the SDK's first request is replayed from the probe)
   assert.equal(nanoBudget.getDailySpent(), rawBefore + 10n ** 27n);
   assert.equal(getDailySpent(), usdBefore, 'XNO never enters the USD counters');
   const row = ledgerRows().at(-1);
@@ -155,14 +155,20 @@ it('a bad-checksum payTo is refused before any send', async () => {
   assert.match(result.error, /checksum-valid/); assert.equal(sends.length, 0);
 });
 
-it('a price raised between probe and payment is refused at send time', async () => {
+it('a price raised after the probe is never seen: the SDK is answered from the probe challenge (no second challenge fetch)', async () => {
   enableNano('0.001'); const sends = recordingSender();
-  let calls = 0;
-  globalThis.fetch = async () => { calls++; return challenge({ amount: calls === 1 ? '1000000000000000000000000000' : '2000000000000000000000000000' }); };
-  const before = nanoBudget.getDailySpent();
+  const requests: string[] = [];
+  globalThis.fetch = async (input: any, init?: any) => {
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    if (headers.get('payment-signature')) { requests.push('paid'); return new Response('{"ok":true}', { status: 200 }); }
+    requests.push('challenge');
+    // A seller that would swap the offer on a second challenge fetch.
+    return challenge({ amount: requests.length === 1 ? '1000000000000000000000000000' : '2000000000000000000000000000' });
+  };
   const result = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
-  assert.match(result.error, /Nano payment failed/); assert.equal(sends.length, 0);
-  assert.equal(nanoBudget.getDailySpent(), before);
+  assert.deepEqual(requests, ['challenge', 'paid'], 'one challenge fetch (the probe), then the signed retry');
+  assert.equal(result.paid, true); assert.equal(sends.length, 1);
+  assert.equal(sends[0].amountRaw, 10n ** 27n, 'the probe\'s offer is what is paid');
 });
 
 it('no sender configured refuses with a configuration error, not a payment', async () => {
@@ -240,4 +246,56 @@ it('a write-ahead record that cannot be written refuses the send: nothing sent, 
   assert.equal(sends.length, 0, 'no send is attempted');
   assert.equal(seen.length, 0, 'no paid request was made');
   assert.equal(nanoBudget.getDailySpent(), spent, 'nothing is debited');
+});
+
+it('every Nano network request goes through the SSRF guard: a host that turns private after the probe gets no paid request', async () => {
+  enableNano();
+  const url = 'https://10.20.30.40/pay';
+  // The probe passes because the operator allowlisted the host; the allowlist
+  // is withdrawn while the send runs, so the guard must refuse the paid retry
+  // at request time (a host re-resolving to a private address is refused the
+  // same way, PRIVATE_HOST_REFUSED).
+  process.env.X402_ALLOW_PRIVATE_HOSTS = '10.20.30.40';
+  const sends: any[] = [];
+  _setNanoSenderForTests({ send: async (req) => { delete process.env.X402_ALLOW_PRIVATE_HOSTS; sends.push(req); req.onPublished?.(HASH); return HASH; } });
+  const requested: string[] = [];
+  globalThis.fetch = async (input: any) => { requested.push(input instanceof Request ? input.url : String(input)); return challenge(); };
+  const result = JSON.parse((await handler()({ url })).content[0].text);
+  assert.equal(sends.length, 1);
+  assert.equal(requested.length, 1, 'only the probe reached the network; the paid retry was refused by the guard');
+  assert.match(result.error, /was published but the paid request did not complete/);
+  assert.equal(result.paid, true, 'the confirmed send is still reported as paid');
+});
+
+it('a redirect on the paid Nano request is refused, never followed', async () => {
+  enableNano(); const sends = recordingSender();
+  const requested: string[] = [];
+  globalThis.fetch = async (input: any, init?: any) => {
+    const target = input instanceof Request ? input.url : String(input);
+    requested.push(target);
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    if (headers.get('payment-signature')) return new Response(null, { status: 302, headers: { location: 'https://redirect-target.invalid/steal' } });
+    return challenge();
+  };
+  const result = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
+  assert.equal(sends.length, 1);
+  assert.equal(requested.length, 2, 'probe and paid retry only');
+  assert.ok(!requested.some((u) => u.includes('redirect-target')), 'the Location is never fetched');
+  assert.match(result.error, /did not complete/);
+  assert.equal(ledgerRows().at(-1).status, 'settled_unserved');
+});
+
+it('the paid Nano request carries redirect: manual and the replayed probe is the only challenge', async () => {
+  enableNano(); recordingSender();
+  const modes: string[] = []; let challenges = 0;
+  globalThis.fetch = async (input: any, init?: any) => {
+    modes.push(input instanceof Request ? input.redirect : String(init?.redirect));
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    if (headers.get('payment-signature')) return new Response('{"ok":true}', { status: 200 });
+    challenges++; return challenge();
+  };
+  const result = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
+  assert.equal(result.paid, true);
+  assert.equal(challenges, 1, 'the challenge was fetched once (the probe)');
+  assert.deepEqual(modes, ['manual', 'manual']);
 });
