@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { x402Client } from '@x402/fetch';
-import { NanoBudget, guardNanoPayments, nanoSpentFromLedger } from './budget.js';
+import { NanoBudget, NanoLedgerCorruptError, guardNanoPayments, nanoSpentFromLedger } from './budget.js';
 
 // Hermetic ledgers: every budget in this file reads its own temp ledger,
 // never the operator's ./x402-payments.jsonl.
@@ -103,19 +103,73 @@ it('rows from other UTC days are ignored', () => {
   budget.reserve(10n ** 27n);
   assert.throws(() => budget.reserve(1n), /daily/);
 });
-it('failed rows without a published block, other chains and malformed rows are ignored', () => {
+it('failed rows without a published block and rows of other chains are ignored', () => {
   const path = ledger(
     row({ status: 'failed', tx_hash: undefined }),
     row({ status: 'failed', tx_hash: 'not-a-hash', amount_raw: '5' }),
     row({ chain: 'casper', amount_motes: '7', amount_raw: '7' }),
     row({ chain: 'base', amount_usdc: 0.5, amount_raw: '9' }),
-    row({ amount_raw: '-1000' }), row({ amount_raw: '1.5' }), row({ amount_raw: 12 }), row({ amount_raw: '1e30' }),
-    row({ amount_raw: String(1n << 128n) }), row({ amount_raw: '' }), row({ amount_raw: undefined }),
-    row({ timestamp: 20260101 }), row({ status: 'pending' }),
-    '{not json', 'null', '[]', '42',
+    row({ chain: 'base', amount_usdc: 0.5, amount_raw: '-1', timestamp: 20260101 }),
     row({ amount_raw: '3' }),
   );
   assert.equal(nanoSpentFromLedger(path, TODAY), 3n);
+});
+
+// Fail closed on a damaged ledger: a skipped damaged row could hide spend and
+// let the daily cap be exceeded after a restart.
+function refusesAfterRestart(path: string) {
+  configure('0.001', '0.002');
+  const restarted = budgetOver(path);
+  assert.throws(() => nanoSpentFromLedger(path, TODAY), (err: Error) => err instanceof NanoLedgerCorruptError);
+  assert.throws(() => restarted.getDailySpent(), /disabled.*damaged row/);
+  const { client, sent } = clientFor(restarted);
+  return assert.rejects(client.createPaymentPayload(requirements()), /disabled.*damaged row/).then(() => assert.equal(sent(), 0));
+}
+it('a truncated final write-ahead row (crash mid-append) refuses the send, so the cap cannot be exceeded', async () => {
+  const path = join(tmp, `ledger-${++ledgers}.jsonl`);
+  const writeAhead = JSON.stringify(row({ status: 'authorized_unserved', tx_hash: undefined, send_id: 'send-z', write_ahead: true }));
+  // One full send already counted, then a write-ahead row cut off mid-append.
+  writeFileSync(path, JSON.stringify(row()) + '\n' + writeAhead.slice(0, 60), 'utf8');
+  await refusesAfterRestart(path);
+  // Even a final row that parses but lacks its newline was cut off.
+  const unterminated = join(tmp, `ledger-${++ledgers}.jsonl`);
+  writeFileSync(unterminated, JSON.stringify(row()) + '\n' + writeAhead, 'utf8');
+  await refusesAfterRestart(unterminated);
+});
+it('a malformed JSON line mid-file refuses the send', async () => {
+  for (const bad of ['{not json', '{"timestamp":"2026-01-01T12:00:00.000Z","chain":"nano","amount_raw":"10', 'null', '[]', '42']) {
+    await refusesAfterRestart(ledger(row(), bad, row({ chain: 'base', amount_usdc: 0.5 })));
+  }
+});
+it('a nano row with a negative, non-numeric or out-of-range raw, or a bad timestamp/status/send_id, refuses the send', async () => {
+  const damaged = [
+    { amount_raw: '-1000' }, { amount_raw: '1.5' }, { amount_raw: 12 }, { amount_raw: '1e30' },
+    { amount_raw: String(1n << 128n) }, { amount_raw: '' }, { amount_raw: undefined }, { amount_raw: 'abc' },
+    { timestamp: 20260101 }, { timestamp: 'garbage' }, { timestamp: undefined },
+    { status: 'pending' }, { status: undefined },
+    { send_id: '' }, { send_id: 7 },
+    // A damaged row on another day still fails closed: its day is not trusted.
+    { timestamp: '2025-12-31T12:00:00.000Z', amount_raw: '-5' },
+  ];
+  for (const changes of damaged) {
+    await refusesAfterRestart(ledger(row(), row(changes)));
+  }
+});
+it('a clean ledger still rehydrates and allows sends up to the cap', async () => {
+  configure('0.001', '0.002');
+  const path = ledger(
+    row({ chain: 'base', amount_usdc: 0.5 }),
+    row({ status: 'authorized_unserved', tx_hash: undefined, send_id: 'send-a', write_ahead: true }),
+    row({ status: 'success', send_id: 'send-a' }),
+    '',
+    row({ status: 'failed', tx_hash: undefined, amount_raw: '0' }),
+  );
+  const budget = budgetOver(path);
+  assert.equal(budget.getDailySpent(), 10n ** 27n);
+  const { client, sent } = clientFor(budget);
+  await client.createPaymentPayload(requirements());
+  assert.equal(sent(), 1);
+  assert.throws(() => budget.reserve(1n), /daily/);
 });
 it('the shared counted-spend predicate decides: settled_unserved and authorized_unserved count, failed never does', () => {
   const path = ledger(
