@@ -32,9 +32,17 @@ const RAW_STRING = /^\d{1,39}$/;
  * malformed amount are skipped; they can only fail to add, never subtract.
  * A missing ledger is zero spend; a ledger that exists but cannot be read
  * throws, so the caller fails closed.
+ *
+ * One send, one count: x402_fetch writes a write-ahead `authorized_unserved`
+ * row BEFORE the send and its outcome row after it, both carrying the same
+ * `send_id`. The first counted row of a send_id counts and later rows of the
+ * same send_id are skipped, so a crash right after the send still counts the
+ * write-ahead row and a completed send is never counted twice. Rows without a
+ * send_id (written before the write-ahead record existed) count one by one.
  */
 export function nanoSpentFromLedger(paths: string | readonly string[], date: string, nowMs = Date.now()): bigint {
   let total = 0n;
+  const countedSends = new Set<string>();
   for (const path of typeof paths === 'string' ? [paths] : paths) {
     if (!existsSync(path)) continue;
     const text = readFileSync(path, 'utf-8');
@@ -48,6 +56,10 @@ export function nanoSpentFromLedger(paths: string | readonly string[], date: str
       if (typeof entry.amount_raw !== 'string' || !RAW_STRING.test(entry.amount_raw)) continue;
       const amount = BigInt(entry.amount_raw);
       if (amount > MAX_RAW) continue;
+      if (typeof entry.send_id === 'string' && entry.send_id !== '') {
+        if (countedSends.has(entry.send_id)) continue;
+        countedSends.add(entry.send_id);
+      }
       total += amount;
     }
   }
@@ -103,8 +115,12 @@ export class NanoBudget {
     if (amount > callLimit) throw new Error('Nano per-call budget exceeded');
     if (this.getDailySpent() + amount > dailyLimit) throw new Error('Nano daily budget exceeded');
   }
-  reserve(amount: bigint): void {
+  /** Check, then debit. `beforeDebit` runs between the check and the debit,
+   * synchronously (the write-ahead ledger record): if it throws, nothing is
+   * debited and the throw refuses the send. */
+  reserve(amount: bigint, beforeDebit?: () => void): void {
     this.check(amount);
+    beforeDebit?.();
     this.spent += amount; // synchronous check+debit prevents concurrent bypass
   }
 }
@@ -130,8 +146,11 @@ export function _resetNanoBudgetForTests(): void {
 // free tools (x402_status, x402_check_payment, x402_inspect) still list this
 // rail's caps and today's spend, under unregistered_rails (tools/status.ts).
 
-/** Guard the requirements actually selected by x402, not just the earlier probe. */
-export function guardNanoPayments(client: x402Client, network: string, budget = nanoBudget) {
+/** Guard the requirements actually selected by x402, not just the earlier probe.
+ * `writeAhead` (synchronous) records the authorized amount durably after the
+ * budget check and before the send; if it throws, nothing is debited and the
+ * send is refused (fail closed). */
+export function guardNanoPayments(client: x402Client, network: string, budget = nanoBudget, writeAhead?: (amount: bigint) => void) {
   let authorized = 0n;
   client.onBeforePaymentCreation(async ({ paymentRequired, selectedRequirements }) => {
     if (paymentRequired.x402Version !== 2) throw new Error('Nano requires x402 v2');
@@ -140,7 +159,7 @@ export function guardNanoPayments(client: x402Client, network: string, budget = 
     const amount = nanoAmountRaw(selectedRequirements);
     // At most one send per fetch, including SDK recovery attempts.
     if (authorized !== 0n) throw new Error('Nano payment already authorized for this call');
-    budget.reserve(amount);
+    budget.reserve(amount, writeAhead && (() => writeAhead(amount)));
     authorized = amount;
   });
   return () => authorized;

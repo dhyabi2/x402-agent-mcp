@@ -76,6 +76,12 @@ export interface PaymentLogEntry {
   // Optional: rows written before #59 rehydrate into their chain's mainnet
   // bucket exactly as before (rehydrate tests pin this).
   network?: string;
+  // Nano write-ahead: the rail writes an `authorized_unserved` row with
+  // write_ahead: true BEFORE its irreversible send, then the outcome row
+  // after it; both carry the same send_id, and nano/budget.ts counts one
+  // send_id once. Optional: rows without them read exactly as before.
+  send_id?: string;
+  write_ahead?: boolean;
 }
 
 // Issue #54 (req 3): the ledger location resolves through src/ledger-path.ts
@@ -351,6 +357,17 @@ export function logPayment(entry: PaymentLogEntry): void {
     // Logging is best-effort — don't fail the payment if logging fails
     console.error(`[x402] Failed to log payment: ${err}`);
   }
+}
+
+/** Append one row to the ledger synchronously and THROW if it cannot be
+ * written — unlike logPayment, which is best-effort. This is the write-ahead
+ * record a native-unit rail (Nano) must have on disk before an irreversible
+ * send, so the caller refuses the send when it throws. It touches no USD
+ * in-memory counter: only rails those counters exclude (casper/nano) use it. */
+export function appendLedgerRowStrict(entry: PaymentLogEntry): void {
+  if (entry.chain !== "casper" && entry.chain !== "nano") throw new Error("appendLedgerRowStrict is for the native-unit rails only");
+  prepareLedgerDir(LOG_PATH);
+  appendFileSync(LOG_PATH, JSON.stringify(entry) + "\n", { encoding: "utf-8" });
 }
 
 export function getDailySpent(chain?: string): number {

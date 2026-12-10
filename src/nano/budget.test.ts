@@ -153,3 +153,46 @@ it('the ledger is re-read when the UTC day changes', () => {
   day = TODAY;
   assert.equal(budget.getDailySpent(), 10n ** 27n);
 });
+it('a write-ahead row alone (crash right after the send) counts; with its outcome row (same send_id) it counts once', () => {
+  const crashed = ledger(row({ status: 'authorized_unserved', tx_hash: undefined, send_id: 'send-a', write_ahead: true }));
+  assert.equal(nanoSpentFromLedger(crashed, TODAY), 10n ** 27n);
+  assert.equal(budgetOver(crashed).getDailySpent(), 10n ** 27n, 'a restart after the crash still counts the send');
+  const completed = ledger(
+    row({ status: 'authorized_unserved', tx_hash: undefined, send_id: 'send-a', write_ahead: true }),
+    row({ status: 'success', send_id: 'send-a' }),
+    row({ status: 'authorized_unserved', tx_hash: undefined, send_id: 'send-b', write_ahead: true }),
+    row({ status: 'settled_unserved', send_id: 'send-b' }),
+    row(), // a row written before the write-ahead record existed: no send_id, counted on its own
+  );
+  assert.equal(nanoSpentFromLedger(completed, TODAY), 3n * 10n ** 27n);
+});
+it('a write-ahead record that cannot be written refuses the send and debits nothing', async () => {
+  configure();
+  const budget = new NanoBudget(undefined, empty);
+  let sent = 0;
+  const client = new x402Client();
+  client.setSpendControls(false);
+  client.register('nano:mainnet', { scheme: 'exact', createPaymentPayload: async () => { sent++; return { x402Version: 2, payload: { blockHash: 'AB'.repeat(32) } }; } });
+  const authorized = guardNanoPayments(client, 'nano:mainnet', budget, () => { throw new Error('disk full'); });
+  await assert.rejects(client.createPaymentPayload(requirements()), /disk full/);
+  assert.equal(sent, 0, 'no send is attempted without the write-ahead record');
+  assert.equal(authorized(), 0n);
+  assert.equal(budget.getDailySpent(), 0n, 'nothing is debited');
+});
+it('the write-ahead record is written after the budget check and before the send', async () => {
+  configure();
+  const budget = new NanoBudget(undefined, empty);
+  const order: string[] = [];
+  const client = new x402Client();
+  client.setSpendControls(false);
+  client.register('nano:mainnet', { scheme: 'exact', createPaymentPayload: async () => { order.push('send'); return { x402Version: 2, payload: { blockHash: 'AB'.repeat(32) } }; } });
+  guardNanoPayments(client, 'nano:mainnet', budget, (amount) => { order.push(`write-ahead ${amount}`); });
+  await client.createPaymentPayload(requirements());
+  assert.deepEqual(order, [`write-ahead ${10n ** 27n}`, 'send']);
+  const refused = new x402Client();
+  refused.setSpendControls(false);
+  refused.register('nano:mainnet', { scheme: 'exact', createPaymentPayload: async () => { order.push('send'); return { x402Version: 2, payload: { blockHash: 'AB'.repeat(32) } }; } });
+  guardNanoPayments(refused, 'nano:mainnet', budget, (amount) => { order.push(`write-ahead ${amount}`); });
+  await assert.rejects(refused.createPaymentPayload(requirements({ amount: '1000000000000000000000000001' })), /per-call/);
+  assert.equal(order.length, 2, 'a refused budget check writes no write-ahead record and sends nothing');
+});

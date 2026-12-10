@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { wrapFetchWithPayment, x402Client } from '@x402/fetch';
 import { registerNanoScheme, type NanoSender } from '../nano/client.js';
 import { nanoBudget, guardNanoPayments } from '../nano/budget.js';
 import { rawToXno } from '../nano/networks.js';
-import { logPayment } from '../payment-utils.js';
+import { appendLedgerRowStrict, logPayment } from '../payment-utils.js';
 import { blockingEnforcement, intentEnforcement } from '../payment-intent/executor.js';
 import { intentManager } from '../payment-intent/manager.js';
 import type { IntentRejectCode, PaymentIntent } from '../payment-intent/types.js';
@@ -32,6 +33,10 @@ export async function fetchNano(
   let confirmed: string | undefined;
   let httpStatus: number | undefined;
   let error: string | undefined;
+  let writeAheadFailed = false;
+  // Correlates the write-ahead row with the outcome row: nano/budget.ts
+  // counts one send_id once.
+  const sendId = randomUUID();
   try {
     const client = new x402Client();
     // XNO is not an SDK default asset and USD-denominated SDK caps cannot
@@ -48,7 +53,19 @@ export async function fetchNano(
         : blockingEnforcement({ code: blockedCode ?? 'MALFORMED', executorLabel: 'x402_fetch/nano' }),
     );
     registerNanoScheme(client, sender, network, (hash) => { published = hash; }, (hash) => { confirmed = hash; });
-    authorized = guardNanoPayments(client, network);
+    // The write-ahead ledger record: written synchronously after the budget
+    // check and BEFORE the send, so a crash after the send (or a failed
+    // outcome append below) still leaves the spend counted on restart. If it
+    // cannot be written, the send is refused and nothing is debited.
+    authorized = guardNanoPayments(client, network, nanoBudget, (amount) => {
+      try {
+        appendLedgerRowStrict({ timestamp: new Date().toISOString(), url, method, chain: 'nano', network,
+          currency: 'XNO', amount_raw: amount.toString(), status: 'authorized_unserved', send_id: sendId, write_ahead: true });
+      } catch {
+        writeAheadFailed = true;
+        throw new Error('Nano write-ahead ledger record could not be written');
+      }
+    });
     const transport: typeof fetch = async (input, init) => {
       // X402_PAID_TIMEOUT_MS bounds the paid Nano leg exactly as it bounds
       // the USD and Casper paid legs (the parsed, fail-closed value).
@@ -82,7 +99,9 @@ export async function fetchNano(
     // Never echo SDK/RPC errors: the node URL or wallet id may appear in them.
     error = published
       ? `Nano send ${published} was published but the paid request did not complete; the budget stays reserved`
-      : 'Nano payment failed validation, sending or transport; authorization budget remains reserved if a send was attempted';
+      : writeAheadFailed
+        ? 'Nano payment refused: the write-ahead ledger record could not be written, so nothing was sent'
+        : 'Nano payment failed validation, sending or transport; authorization budget remains reserved if a send was attempted';
     // The tri-state paid flag the USD and Casper legs use: a confirmed send
     // is paid; a send that was attempted without confirmation is 'unknown'
     // (never false after a send); nothing authorized is false.
@@ -102,13 +121,16 @@ export async function fetchNano(
     // - an attempted send with no confirmed block is `authorized_unserved`
     //   (outcome unknown), written with NO expires_at, so it counts until the
     //   UTC day rollover and rehydrates identically after a restart.
+    // This outcome row carries the write-ahead row's send_id, so the two are
+    // counted once; if this best-effort append fails, the write-ahead row
+    // still counts the send.
     // Nothing authorized writes no payment row at all (not a payment).
     const authorizedRaw = authorized();
     if (authorizedRaw > 0n) {
       const status = confirmed === undefined ? 'authorized_unserved' : httpStatus === 200 ? 'success' : 'settled_unserved';
       logPayment({ timestamp: new Date().toISOString(), url, method, chain: 'nano', network: network,
         currency: 'XNO', amount_raw: authorizedRaw.toString(), tx_hash: confirmed ?? published,
-        status, ...(httpStatus !== undefined ? { http_status: httpStatus } : {}), error });
+        status, send_id: sendId, ...(httpStatus !== undefined ? { http_status: httpStatus } : {}), error });
     }
   }
 }

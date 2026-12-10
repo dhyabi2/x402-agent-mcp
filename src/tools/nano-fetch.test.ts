@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { after, afterEach, it } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const dir = mkdtempSync(join(tmpdir(), 'x402-nano-test-'));
@@ -14,7 +14,7 @@ process.env.X402_DIRECTORY_PATH = join(dir, 'endpoints.json');
 writeFileSync(process.env.X402_DIRECTORY_PATH, JSON.stringify({ endpoints: [], categories: [], last_updated: '2026-10-11' }), 'utf8');
 const { registerFetchTool } = await import('./fetch.js');
 const { _setNanoSenderForTests } = await import('../nano/client.js');
-const { nanoBudget } = await import('../nano/budget.js');
+const { nanoBudget, nanoSpentFromLedger, _resetNanoBudgetForTests } = await import('../nano/budget.js');
 const { getDailySpent } = await import('../payment-utils.js');
 const { normalizeRecipient } = await import('../policy/recipient.js');
 const { parseChainFromNetwork } = await import('./probe-utils.js');
@@ -189,4 +189,55 @@ it('policy recipient gate and probe vocabulary know Nano', () => {
   assert.equal(normalizeRecipient('nano', PAY_TO.replace('nano_', 'xrb_')), PAY_TO);
   assert.equal(normalizeRecipient('nano', PAY_TO.slice(0, -1) + '4'), undefined);
   assert.equal(parseChainFromNetwork('nano:mainnet'), 'nano');
+});
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+it('the write-ahead ledger row is on disk before the send; a crash after the send still counts it, and a completed send counts once', async () => {
+  enableNano();
+  const ledgerPath = join(dir, 'ledger.jsonl');
+  writeFileSync(ledgerPath, '', { flag: 'a' });
+  const before = nanoSpentFromLedger(ledgerPath, today());
+  const crashSnapshot = join(dir, 'crash-snapshot.jsonl');
+  const sends: any[] = [];
+  _setNanoSenderForTests({ send: async (req) => {
+    // The process state at the moment of the irreversible send: what a crash
+    // right now would leave behind on disk.
+    writeFileSync(crashSnapshot, readFileSync(ledgerPath, 'utf8'), 'utf8');
+    sends.push(req); req.onPublished?.(HASH); return HASH;
+  } });
+  server();
+  const result = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
+  assert.equal(result.paid, true); assert.equal(sends.length, 1);
+  const atSend = readFileSync(crashSnapshot, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1);
+  assert.equal(atSend.status, 'authorized_unserved'); assert.equal(atSend.write_ahead, true);
+  assert.equal(atSend.chain, 'nano'); assert.equal(atSend.amount_raw, '1000000000000000000000000000');
+  assert.ok(typeof atSend.send_id === 'string' && atSend.send_id !== '');
+  // Crash simulation: a restart that finds only the write-ahead row counts the send.
+  assert.equal(nanoSpentFromLedger(crashSnapshot, today()), before + 10n ** 27n);
+  // Normal path: the outcome row shares the send_id and the send is counted once.
+  const final = ledgerRows().at(-1);
+  assert.equal(final.status, 'success'); assert.equal(final.send_id, atSend.send_id);
+  assert.equal(nanoSpentFromLedger(ledgerPath, today()), before + 10n ** 27n);
+  _resetNanoBudgetForTests();
+  assert.equal(nanoBudget.getDailySpent(), before + 10n ** 27n, 'a restart rebuilds the same total');
+});
+
+it('a write-ahead record that cannot be written refuses the send: nothing sent, nothing debited', async () => {
+  enableNano();
+  const ledgerPath = join(dir, 'ledger.jsonl');
+  const spent = nanoBudget.getDailySpent(); // today's counter is built before the ledger becomes unwritable
+  const saved = readFileSync(ledgerPath, 'utf8');
+  rmSync(ledgerPath); mkdirSync(ledgerPath); // appending to a directory fails, even as root
+  let result: any; const sends = recordingSender(); const seen: any[] = []; server(seen);
+  try {
+    result = JSON.parse((await handler()({ url: 'https://example.invalid' })).content[0].text);
+  } finally {
+    rmSync(ledgerPath, { recursive: true, force: true }); writeFileSync(ledgerPath, saved, 'utf8');
+  }
+  assert.match(result.error, /write-ahead ledger record could not be written, so nothing was sent/);
+  assert.equal(result.paid, false); assert.equal(result.authorization_sent, false);
+  assert.equal(sends.length, 0, 'no send is attempted');
+  assert.equal(seen.length, 0, 'no paid request was made');
+  assert.equal(nanoBudget.getDailySpent(), spent, 'nothing is debited');
 });

@@ -195,10 +195,13 @@ it('nano limits: a paid Nano call is a counted row in the shared ledger and a re
   const result = await call({});
   assert.equal(result.paid, true); assert.equal(sends.length, 1);
   const rows = ledgerRows();
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].chain, 'nano'); assert.equal(rows[0].status, 'success');
-  assert.equal(rows[0].amount_raw, ONE_MILLI_XNO); assert.equal(typeof rows[0].amount_raw, 'string');
-  assert.equal(isCountedSpend(rows[0], Date.now()), true, 'the shared predicate counts the row');
+  // The write-ahead row (before the send) and the outcome row share a send_id.
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].write_ahead, true); assert.equal(rows[0].status, 'authorized_unserved');
+  assert.equal(rows[0].send_id, rows[1].send_id);
+  assert.equal(rows[1].chain, 'nano'); assert.equal(rows[1].status, 'success');
+  assert.equal(rows[1].amount_raw, ONE_MILLI_XNO); assert.equal(typeof rows[1].amount_raw, 'string');
+  assert.equal(isCountedSpend(rows[1], Date.now()), true, 'the shared predicate counts the row');
   assert.equal(getDailySpent(), usdBefore, 'XNO never enters the USD counters');
   // A restart: the in-memory counter is gone, the ledger is not.
   _resetNanoBudgetForTests();
@@ -213,10 +216,10 @@ it('nano limits: a published send without confirmation is authorized_unserved, c
   const result = await call({});
   assert.equal(result.paid, 'unknown'); assert.equal(result.authorization_sent, true);
   const rows = ledgerRows();
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].status, 'authorized_unserved'); assert.equal(rows[0].expires_at, undefined);
-  assert.equal(rows[0].tx_hash, HASH);
-  assert.equal(isCountedSpend(rows[0], Date.now() + 2 * 60 * 60 * 1000), true, 'counts past any intent TTL');
+  assert.equal(rows.length, 2); assert.equal(rows[0].write_ahead, true); assert.equal(rows[0].send_id, rows[1].send_id);
+  assert.equal(rows[1].status, 'authorized_unserved'); assert.equal(rows[1].expires_at, undefined);
+  assert.equal(rows[1].tx_hash, HASH);
+  assert.equal(isCountedSpend(rows[1], Date.now() + 2 * 60 * 60 * 1000), true, 'counts past any intent TTL');
   _resetNanoBudgetForTests();
   const second = await call({});
   assert.match(second.error, /Nano daily budget exceeded/);
