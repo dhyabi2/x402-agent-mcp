@@ -129,7 +129,7 @@ Nano has no off-chain authorization a facilitator could settle later, so the pay
 
 | Env var | Default | Description |
 |---------|---------|-------------|
-| `NANO_RPC_URL` | — | Your node's RPC endpoint (wallet RPC enabled). Keep it on localhost or a private network |
+| `NANO_RPC_URL` | — | Your node's RPC endpoint (wallet RPC enabled). Must be `https://`; plain `http://` is accepted only on loopback (127.0.0.0/8, `::1`, `localhost`), because the send call carries the wallet id. No credentials in the URL. Replies over 64 KiB are refused |
 | `NANO_WALLET_ID` | — | Node wallet id holding the source account's key — treat it as a secret; a set value counts as a loaded payment key for `X402_NETWORK_MODE` |
 | `NANO_SOURCE_ACCOUNT` | — | `nano_` account the payments are sent from |
 | `NANO_MAX_PAYMENT_PER_CALL` | disabled | Maximum per send in decimal XNO (e.g. `0.01`) |

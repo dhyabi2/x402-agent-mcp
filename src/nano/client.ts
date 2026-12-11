@@ -52,20 +52,88 @@ export interface RpcWalletSenderOptions {
 
 const BLOCK_HASH = /^[0-9A-Fa-f]{64}$/;
 
-/** Default HTTP transport for the node RPC: bounded, redirect-refusing, JSON only. */
+/** Largest node RPC reply read, in bytes; anything longer is refused unread. */
+const MAX_RPC_RESPONSE_BYTES = 65536;
+
+/** True for a loopback host: 127.0.0.0/8, ::1 or localhost. */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === "localhost" || host === "[::1]") return true;
+  const octets = host.split(".");
+  return octets.length === 4 && octets[0] === "127" && octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255);
+}
+
+/**
+ * Validate the node RPC URL. The send call carries the wallet id, so the URL
+ * must be https; plain http is accepted only on loopback, where nothing
+ * crosses the network. Credentials in the URL are refused too.
+ */
+export function checkNanoRpcUrl(raw: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("NANO_RPC_URL is not a valid URL");
+  }
+  if (url.username || url.password) throw new Error("NANO_RPC_URL must not contain a username or password");
+  if (url.protocol === "https:") return url;
+  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return url;
+  throw new Error(
+    "NANO_RPC_URL must use https; plain http is allowed only on loopback (127.0.0.0/8, ::1, localhost), because the send call carries the wallet id",
+  );
+}
+
+/** Read at most `limit` bytes of a reply body, cancelling the stream once it is over. */
+async function readCappedText(response: Response, limit: number): Promise<string> {
+  const tooLarge = () => new Error("Nano RPC response exceeds size limit");
+  const declared = response.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared) > limit) {
+    await response.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Default HTTP transport for the node RPC: https (or loopback http) only,
+ * bounded in time and size, redirect-refusing, JSON only. The URL is checked
+ * here, when the transport is built, before any request.
+ */
 export function httpNanoRpc(url: string, timeoutMs = 15000): NanoRpc {
+  const target = checkNanoRpcUrl(url).href;
   return async (body) => {
-    const response = await fetch(url, {
+    const response = await fetch(target, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const text = await response.text();
-    if (text.length > 65536) throw new Error("Nano RPC response exceeds size limit");
-    if (!response.ok) throw new Error(`Nano RPC HTTP ${response.status}`);
-    return JSON.parse(text);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Nano RPC HTTP ${response.status}`);
+    }
+    return JSON.parse(await readCappedText(response, MAX_RPC_RESPONSE_BYTES));
   };
 }
 
